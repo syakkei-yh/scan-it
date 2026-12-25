@@ -1,0 +1,1260 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="scan-it-token" content="__SCAN_IT_TOKEN__" />
+<meta name="scan-it-platform" content="__SCAN_IT_PLATFORM__" />
+<title>Scan It!</title>
+<style>
+  :root {
+    --bg: #f5f5f4;
+    --surface: #ffffff;
+    --surface-subtle: #fafaf9;
+    --surface-dark: #141415;
+    --ink: #18181b;
+    --ink-secondary: #52525b;
+    --ink-muted: #71717a;
+    --border: rgba(24, 24, 27, 0.11);
+    --border-strong: rgba(24, 24, 27, 0.22);
+    --accent: #ea580c;
+    --accent-hover: #c2410c;
+    --accent-soft: rgba(234, 88, 12, 0.10);
+    --ok: #16a34a;
+    --warn: #d97706;
+    --err: #dc2626;
+    --radius: 2px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif;
+    --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", "Consolas", monospace;
+    --ease-swiss: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f0f10;
+      --surface: #18181b;
+      --surface-subtle: #141416;
+      --surface-dark: #09090b;
+      --ink: #f4f4f5;
+      --ink-secondary: #a1a1aa;
+      --ink-muted: #71717a;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.20);
+      --accent-soft: rgba(234, 88, 12, 0.18);
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); font-family: var(--font-sans); font-size: 13px; -webkit-font-smoothing: antialiased; user-select: none; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; background: none; border: none; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .hidden { display: none !important; }
+
+  /* ── GPU Launch Splash (SWISS SHUTTER 1.38s) ── */
+  #splash {
+    position: fixed; inset: 0; z-index: 9999; background: #0b0b0c;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+    pointer-events: none;
+    animation: splashFade 0.28s var(--ease-swiss) 1.12s forwards;
+  }
+  .shutter-blade {
+    position: absolute; left: 0; right: 0; height: 50.5%; background: #141416;
+    border-color: rgba(255,255,255,0.10); border-style: solid; border-width: 0;
+    will-change: transform;
+  }
+  .shutter-top { top: 0; border-bottom-width: 1px; animation: bladeTop 0.56s var(--ease-swiss) 0.18s forwards; }
+  .shutter-bot { bottom: 0; border-top-width: 1px; animation: bladeBot 0.56s var(--ease-swiss) 0.18s forwards; }
+  .splash-reticle {
+    position: relative; width: 220px; height: 84px; display: flex; align-items: center; justify-content: center;
+    opacity: 0; transform: scale(0.92);
+    animation: reticleIn 0.44s var(--ease-swiss) 0.14s forwards, reticleOut 0.24s var(--ease-swiss) 1.04s forwards;
+  }
+  .splash-word {
+    font-size: 28px; font-weight: 700; letter-spacing: 0.22em; color: #f4f4f5; text-indent: 0.22em;
+    display: flex; align-items: baseline; gap: 6px;
+  }
+  .splash-dot {
+    width: 9px; height: 9px; border-radius: 50%; background: var(--accent); display: inline-block;
+    transform: scale(0); animation: dotPop 0.34s cubic-bezier(0.34, 1.56, 0.64, 1) 0.48s forwards;
+  }
+  .splash-scanline {
+    position: absolute; left: 0; right: 0; height: 1px; background: var(--accent); opacity: 0;
+    top: 50%; will-change: transform, opacity;
+    animation: scanSweep 0.52s var(--ease-swiss) 0.36s forwards;
+  }
+  .splash-corner { position: absolute; width: 14px; height: 14px; border: 1.5px solid rgba(255,255,255,0.45); }
+  .sc-tl { top: 0; left: 0; border-right: 0; border-bottom: 0; }
+  .sc-tr { top: 0; right: 0; border-left: 0; border-bottom: 0; }
+  .sc-bl { bottom: 0; left: 0; border-right: 0; border-top: 0; }
+  .sc-br { bottom: 0; right: 0; border-left: 0; border-top: 0; }
+  @keyframes bladeTop { to { transform: translateY(-102%); } }
+  @keyframes bladeBot { to { transform: translateY(102%); } }
+  @keyframes reticleIn { to { opacity: 1; transform: scale(1); } }
+  @keyframes reticleOut { to { opacity: 0; transform: scale(1.04); } }
+  @keyframes dotPop { to { transform: scale(1); } }
+  @keyframes scanSweep {
+    0% { opacity: 0.9; transform: translateY(-42px); }
+    100% { opacity: 0; transform: translateY(42px); }
+  }
+  @keyframes splashFade { to { opacity: 0; visibility: hidden; } }
+  @media (prefers-reduced-motion: reduce) {
+    #splash { display: none !important; }
+  }
+
+  /* ── App Shell ── */
+  .app { display: grid; grid-template-columns: 236px 1fr 312px; height: 100vh; width: 100vw; }
+  .app.no-inspector { grid-template-columns: 236px 1fr 0px; }
+  .app.no-inspector .inspector { border-left: 0; overflow: hidden; }
+
+  /* ── Left Sidebar: INDEX / 書庫 ── */
+  .sidebar {
+    background: var(--surface-subtle); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-width: 0;
+  }
+  .brand {
+    padding: 16px 16px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: 0.14em; display: flex; align-items: center; gap: 7px; }
+  .brand-led { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+  .brand-ver { font-size: 10px; color: var(--ink-muted); letter-spacing: 0.08em; }
+  .sidebar-section-head {
+    padding: 12px 16px 6px; font-size: 10px; font-weight: 600; letter-spacing: 0.14em;
+    color: var(--ink-muted); text-transform: uppercase; display: flex; align-items: center; justify-content: space-between;
+  }
+  .project-list { flex: 1; overflow-y: auto; padding: 4px 0; }
+  .proj-item {
+    position: relative; width: 100%; text-align: left; padding: 10px 14px 10px 16px;
+    border-bottom: 1px solid transparent; transition: background 0.14s ease;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .proj-item:hover { background: rgba(128,128,128,0.08); }
+  .proj-item.active { background: var(--surface); border-bottom-color: var(--border); border-top: 1px solid var(--border); }
+  .proj-item.active::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--accent);
+  }
+  .proj-name { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .proj-meta { font-size: 10.5px; color: var(--ink-muted); display: flex; gap: 8px; align-items: center; }
+  .badge-warn { color: var(--warn); font-weight: 600; }
+
+  .sidebar-actions { padding: 10px 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .spec-footer {
+    padding: 10px 14px 12px; border-top: 1px solid var(--border); background: var(--bg);
+    font-size: 10px; color: var(--ink-muted); display: flex; flex-direction: column; gap: 5px;
+  }
+  .spec-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .led-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; margin-right: 5px; background: var(--ink-muted); }
+  .led-dot.ok { background: var(--ok); }
+  .led-dot.warn { background: var(--warn); }
+
+  /* ── Buttons ── */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 12px; font-size: 12px; font-weight: 600; border-radius: var(--radius);
+    border: 1px solid var(--border-strong); background: var(--surface);
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+    white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--ink-secondary); background: var(--surface-subtle); }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  .btn-dark { background: var(--ink); border-color: var(--ink); color: var(--surface); }
+  .btn-dark:hover:not(:disabled) { opacity: 0.88; background: var(--ink); }
+  .btn-sm { padding: 5px 9px; font-size: 11px; }
+  .btn-block { width: 100%; }
+  .keycap {
+    font-family: var(--font-mono); font-size: 9.5px; padding: 1px 4px;
+    border: 1px solid var(--border-strong); border-radius: 2px; color: var(--ink-muted);
+    background: var(--bg); line-height: 1.25;
+  }
+
+  /* ── Main Pane ── */
+  .main { display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .toolbar {
+    height: 50px; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--surface);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  }
+  .toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .doc-title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .seg {
+    display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--bg); padding: 2px; gap: 2px;
+  }
+  .seg button {
+    padding: 4px 10px; font-size: 11px; font-weight: 600; border-radius: 1px; color: var(--ink-secondary);
+  }
+  .seg button.active { background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--border); }
+
+  /* ── Progress Banner ── */
+  .progress-bar-wrap {
+    padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .progress-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink-secondary); }
+  .progress-track { height: 3px; background: var(--border); overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.2s var(--ease-swiss); }
+
+  /* ── Empty Drop Zone ── */
+  .empty-stage {
+    flex: 1; display: flex; align-items: center; justify-content: center; padding: 36px;
+  }
+  .drop-card {
+    position: relative; width: 100%; max-width: 540px; padding: 52px 36px;
+    background: var(--surface); border: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: center; text-align: center; gap: 16px;
+  }
+  .corner { position: absolute; width: 16px; height: 16px; border: 2px solid var(--ink-secondary); }
+  .c-tl { top: -1px; left: -1px; border-right: 0; border-bottom: 0; }
+  .c-tr { top: -1px; right: -1px; border-left: 0; border-bottom: 0; }
+  .c-bl { bottom: -1px; left: -1px; border-right: 0; border-top: 0; }
+  .c-br { bottom: -1px; right: -1px; border-left: 0; border-top: 0; }
+  .drop-kicker { font-size: 10px; letter-spacing: 0.18em; color: var(--accent); font-weight: 700; }
+  .drop-heading { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .drop-sub { font-size: 12.5px; color: var(--ink-secondary); line-height: 1.65; max-width: 400px; }
+  .drop-btns { display: flex; gap: 10px; margin-top: 4px; flex-wrap: wrap; justify-content: center; }
+  .drop-spec { font-size: 10.5px; color: var(--ink-muted); letter-spacing: 0.04em; margin-top: 6px; }
+
+  /* ── 1px Proof-Sheet Grid ── */
+  .grid-scroll { flex: 1; overflow-y: auto; padding: 14px; }
+  .proof-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(152px, 1fr));
+    gap: 1px; background: var(--border); border: 1px solid var(--border);
+  }
+  .page-cell {
+    background: var(--surface); padding: 10px; display: flex; flex-direction: column; gap: 7px;
+    cursor: pointer; position: relative; transition: background 0.12s ease;
+  }
+  .page-cell:hover { background: var(--surface-subtle); }
+  .page-cell.selected { outline: 2px solid var(--accent); outline-offset: -2px; z-index: 2; }
+  .thumb-box {
+    aspect-ratio: 0.707; background: #e7e5e4; display: flex; align-items: center; justify-content: center;
+    overflow: hidden; border: 1px solid var(--border);
+  }
+  .thumb-box img { width: 100%; height: 100%; object-fit: contain; background: #fff; }
+  .cell-foot { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; gap: 4px; }
+  .cell-idx { font-weight: 700; color: var(--ink); }
+  .pill {
+    font-size: 9px; font-weight: 700; letter-spacing: 0.05em; padding: 1px 4px;
+    border-radius: 1px; border: 1px solid var(--border); color: var(--ink-secondary);
+  }
+  .pill.color { border-color: rgba(37,99,235,0.35); color: #2563eb; background: rgba(37,99,235,0.06); }
+  .pill.warn { border-color: rgba(217,119,6,0.45); color: var(--warn); background: rgba(217,119,6,0.09); }
+  .pill.ocr { border-color: rgba(22,163,74,0.35); color: var(--ok); }
+
+  /* ── Right Inspector ── */
+  .inspector {
+    background: var(--surface); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; min-width: 0; overflow-y: auto;
+  }
+  .insp-head {
+    height: 50px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  .insp-title { font-size: 11px; font-weight: 700; letter-spacing: 0.14em; color: var(--ink-muted); }
+  .insp-body { padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+  .insp-preview {
+    background: #141415; border: 1px solid var(--border); padding: 8px;
+    display: flex; align-items: center; justify-content: center; min-height: 210px; max-height: 310px;
+  }
+  .insp-preview img { max-width: 100%; max-height: 292px; object-fit: contain; background: #fff; }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--border); border: 1px solid var(--border); }
+  .kv { background: var(--surface-subtle); padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; }
+  .kv-k { font-size: 9.5px; color: var(--ink-muted); letter-spacing: 0.08em; }
+  .kv-v { font-size: 11.5px; font-weight: 600; }
+  .field-label { font-size: 10px; font-weight: 700; letter-spacing: 0.10em; color: var(--ink-muted); margin-bottom: 5px; display: block; }
+  .review-box {
+    padding: 8px 10px; border: 1px solid rgba(217,119,6,0.45); background: rgba(217,119,6,0.08);
+    font-size: 11px; color: var(--warn); line-height: 1.5;
+  }
+  .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .btn-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+
+  /* ── Modals ── */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 500; background: rgba(0, 0, 0, 0.56);
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+    backdrop-filter: blur(4px);
+  }
+  .modal {
+    background: var(--surface); border: 1px solid var(--border-strong);
+    width: 100%; max-width: 520px; max-height: 92vh; overflow-y: auto;
+    display: flex; flex-direction: column;
+  }
+  .modal-lg { max-width: 980px; width: 94vw; height: 88vh; background: #121213; color: #f4f4f5; border-color: rgba(255,255,255,0.16); }
+  .modal-head {
+    padding: 14px 18px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .modal-lg .modal-head { border-bottom-color: rgba(255,255,255,0.12); }
+  .modal-title { font-size: 13px; font-weight: 700; letter-spacing: 0.10em; }
+  .modal-body { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .modal-foot {
+    padding: 12px 18px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  }
+  .modal-lg .modal-foot { border-top-color: rgba(255,255,255,0.12); }
+  .form-input, .form-select {
+    width: 100%; padding: 7px 10px; border: 1px solid var(--border-strong);
+    background: var(--surface-subtle); border-radius: var(--radius); font-size: 12.5px;
+  }
+  .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 8px 10px; border: 1px solid var(--border); background: var(--surface-subtle);
+  }
+  .toggle-row small { display: block; color: var(--ink-muted); font-size: 10.5px; margin-top: 1px; }
+  .toggle-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+
+  /* ── Curve Editor Canvas ── */
+  .curve-stage {
+    flex: 1; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at center, #1c1c1e 0%, #0e0e0f 100%);
+  }
+  #curve-canvas { display: block; max-width: 100%; max-height: 100%; cursor: crosshair; touch-action: none; }
+  .curve-hud {
+    position: absolute; top: 12px; left: 14px; padding: 6px 10px;
+    background: rgba(0,0,0,0.68); border: 1px solid rgba(255,255,255,0.16);
+    font-size: 11px; color: #e4e4e7; pointer-events: none;
+  }
+
+  /* ── Toast ── */
+  #toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    z-index: 900; padding: 8px 14px; background: #18181b; color: #fff;
+    border: 1px solid rgba(255,255,255,0.18); font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+  }
+  #toast.show { opacity: 1; }
+  .export-done-box {
+    padding: 12px; border: 1px solid rgba(22,163,74,0.45); background: rgba(22,163,74,0.08);
+    font-size: 12px; line-height: 1.6; display: flex; flex-direction: column; gap: 8px;
+  }
+</style>
+</head>
+<body>
+
+<!-- Launch Splash -->
+<div id="splash" aria-hidden="true">
+  <div class="shutter-blade shutter-top"></div>
+  <div class="shutter-blade shutter-bot"></div>
+  <div class="splash-reticle">
+    <span class="splash-corner sc-tl"></span>
+    <span class="splash-corner sc-tr"></span>
+    <span class="splash-corner sc-bl"></span>
+    <span class="splash-corner sc-br"></span>
+    <div class="splash-word">SCAN IT<span class="splash-dot"></span></div>
+    <div class="splash-scanline"></div>
+  </div>
+</div>
+
+<!-- Main App Shell -->
+<div id="app" class="app no-inspector">
+  <!-- Left Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-title"><span class="brand-led"></span>SCAN IT!</div>
+      <span class="brand-ver mono">v1.0</span>
+    </div>
+    <div class="sidebar-section-head">
+      <span>INDEX / 書庫</span>
+      <span id="proj-count" class="mono">0</span>
+    </div>
+    <div id="project-list" class="project-list"></div>
+    <div class="sidebar-actions">
+      <button id="btn-import-files" class="btn btn-primary btn-block">写真を取り込む <span class="keycap" style="background:rgba(255,255,255,0.18);color:#fff;border-color:rgba(255,255,255,0.35);">Ctrl+I</span></button>
+      <button id="btn-import-folder" class="btn btn-block">フォルダから取り込む</button>
+    </div>
+    <div class="spec-footer mono">
+      <div class="spec-row">
+        <span><span id="led-ocr" class="led-dot"></span><span id="spec-ocr-label">OCR CHECK...</span></span>
+        <span id="spec-platform">—</span>
+      </div>
+      <div class="spec-row">
+        <span>ENGINE</span>
+        <span id="spec-mem">— MB</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Center Workspace -->
+  <main class="main">
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <span id="doc-title" class="doc-title">Scan It!</span>
+        <span id="doc-meta" class="mono" style="font-size:11px;color:var(--ink-muted);"></span>
+      </div>
+      <div class="toolbar-right">
+        <div id="filter-seg" class="seg hidden">
+          <button data-filter="all" class="active">すべて</button>
+          <button data-filter="review">要確認のみ (<span id="review-count" class="mono">0</span>)</button>
+        </div>
+        <button id="btn-run-batch" class="btn btn-sm hidden">未処理を実行</button>
+        <button id="btn-export" class="btn btn-dark btn-sm hidden">PDF / MD 書き出し <span class="keycap" style="background:transparent;color:inherit;border-color:currentColor;opacity:0.65;">Ctrl+E</span></button>
+      </div>
+    </header>
+
+    <div id="progress-wrap" class="progress-bar-wrap hidden">
+      <div class="progress-head">
+        <span id="progress-label">処理中...</span>
+        <span id="progress-count" class="mono">0 / 0</span>
+      </div>
+      <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+    </div>
+
+    <!-- Empty Drop Stage -->
+    <section id="empty-stage" class="empty-stage">
+      <div class="drop-card">
+        <span class="corner c-tl"></span><span class="corner c-tr"></span>
+        <span class="corner c-bl"></span><span class="corner c-br"></span>
+        <span class="drop-kicker mono">OPTICAL BOOK SCANNER</span>
+        <h1 class="drop-heading">撮影した本を、検索できるPDFへ。</h1>
+        <p class="drop-sub">iPhoneなどで撮影した書籍写真（HEIC / JPEG / PNG）を自動で3D湾曲補正・背景純白化・高精度日本語OCRし、しおり付き検索可能PDFとMarkdownを出力します。</p>
+        <div class="drop-btns">
+          <button id="empty-btn-files" class="btn btn-primary">写真を選択して開始</button>
+          <button id="empty-btn-folder" class="btn">フォルダを選択</button>
+        </div>
+        <div class="drop-spec mono">UVDOC 3D DEWARP · SCANSNAP TONE · NDLOCR-LITE V2 · TABLECENTERNET</div>
+      </div>
+    </section>
+
+    <!-- Proof Sheet Grid -->
+    <section id="grid-scroll" class="grid-scroll hidden">
+      <div id="proof-grid" class="proof-grid"></div>
+    </section>
+  </main>
+
+  <!-- Right Inspector -->
+  <aside id="inspector" class="inspector">
+    <div class="insp-head">
+      <span class="insp-title mono">INSPECTOR</span>
+      <span id="insp-page-num" class="mono" style="font-size:11px;font-weight:700;">—</span>
+    </div>
+    <div id="insp-body" class="insp-body"></div>
+  </aside>
+</div>
+
+<!-- Import Modal -->
+<div id="import-modal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <span class="modal-title mono">IMPORT / 取り込み設定</span>
+      <button id="import-close" class="btn btn-sm">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="import-summary" class="mono" style="font-size:11px;color:var(--ink-secondary);padding:8px 10px;background:var(--surface-subtle);border:1px solid var(--border);">解析中...</div>
+      <div>
+        <label class="field-label">書籍タイトル</label>
+        <input id="imp-title" class="form-input" type="text" placeholder="書籍名を入力" />
+      </div>
+      <div class="form-grid-2">
+        <div>
+          <label class="field-label">文字方向</label>
+          <select id="imp-writing" class="form-select">
+            <option value="horizontal">横書き（技術書・ビジネス書）</option>
+            <option value="vertical">縦書き（小説・新書）</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">綴じ方向</label>
+          <select id="imp-binding" class="form-select">
+            <option value="l2r">左綴じ（横開き）</option>
+            <option value="r2l">右綴じ（縦書き本）</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div>
+          <label class="field-label">撮影レイアウト</label>
+          <select id="imp-layout" class="form-select">
+            <option value="single">単ページ（1枚＝1ページ）</option>
+            <option value="spread">見開き（中央で2分割）</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">判型プリセット</label>
+          <select id="imp-preset" class="form-select">
+            <option value="auto">自動</option>
+            <option value="bunko">文庫 (A6)</option>
+            <option value="shinsho">新書</option>
+            <option value="shiroku">四六判</option>
+            <option value="a5">A5</option>
+            <option value="b5">B5</option>
+            <option value="a4">A4</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="import-cancel" class="btn">キャンセル</button>
+      <button id="import-submit" class="btn btn-primary">取り込んで自動補正</button>
+    </div>
+  </div>
+</div>
+
+<!-- Curve Editor Modal -->
+<div id="curve-modal" class="modal-backdrop hidden">
+  <div class="modal modal-lg">
+    <div class="modal-head">
+      <span class="modal-title mono">6-POINT CURVE EDITOR / 湾曲・四辺手動補正</span>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button id="curve-reset" class="btn btn-sm" style="background:#27272a;border-color:#3f3f46;color:#f4f4f5;">自動点に戻す</button>
+        <button id="curve-close" class="btn btn-sm" style="background:#27272a;border-color:#3f3f46;color:#f4f4f5;">✕</button>
+      </div>
+    </div>
+    <div class="curve-stage">
+      <canvas id="curve-canvas"></canvas>
+      <div id="curve-hud" class="curve-hud mono">ドラッグして6点（TL/TM/TR/BL/BM/BR）を紙面の端に合わせます</div>
+    </div>
+    <div class="modal-foot">
+      <span class="mono" style="font-size:11px;color:#a1a1aa;margin-right:auto;">TL · TM · TR（上辺）／ BL · BM · BR（下辺）</span>
+      <button id="curve-cancel" class="btn" style="background:#27272a;border-color:#3f3f46;color:#f4f4f5;">キャンセル</button>
+      <button id="curve-apply" class="btn btn-primary">適用してプレビュー</button>
+    </div>
+  </div>
+</div>
+
+<!-- Export Modal -->
+<div id="export-modal" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <span class="modal-title mono">COLOPHON / 書き出し設定</span>
+      <button id="export-close" class="btn btn-sm">✕</button>
+    </div>
+    <div class="modal-body">
+      <div>
+        <label class="field-label">ファイル名（拡張子なし）</label>
+        <input id="exp-title" class="form-input" type="text" />
+      </div>
+      <div>
+        <label class="field-label">出力先フォルダ</label>
+        <div style="display:flex;gap:6px;">
+          <input id="exp-dir" class="form-input mono" type="text" placeholder="未指定時はアプリ標準フォルダ" readonly />
+          <button id="exp-pick-dir" class="btn">選択</button>
+        </div>
+      </div>
+      <div>
+        <label class="field-label">OCR エンジン</label>
+        <select id="exp-engine" class="form-select"></select>
+      </div>
+      <label class="toggle-row">
+        <div><strong>異体字を現代漢字に正規化</strong><small>旧字体・異体字を新字体へ自動統合（NDL包摂表）</small></div>
+        <input id="exp-norm" type="checkbox" />
+      </label>
+      <label class="toggle-row">
+        <div><strong>しおり（PDF Outlines）を自動生成</strong><small>検出した章・見出しから目次を作成</small></div>
+        <input id="exp-outlines" type="checkbox" checked />
+      </label>
+      <label class="toggle-row">
+        <div><strong>Markdown（.md）も同時出力</strong><small>表構造（GFM Table）付きテキストを保存</small></div>
+        <input id="exp-md" type="checkbox" checked />
+      </label>
+      <label class="toggle-row">
+        <div><strong>書き出し後に中間画像を自動整理</strong><small>ディスク容量を節約（元写真とOCR結果は保持）</small></div>
+        <input id="exp-slim" type="checkbox" />
+      </label>
+      <div class="mono" style="font-size:10.5px;color:var(--ink-muted);line-height:1.5;">
+        ※ 初回OCR実行時に NDLOCR-Lite ver.2 モデル（約177MB）が自動ダウンロードされ、PCにキャッシュされます。
+      </div>
+      <div id="export-progress" class="hidden" style="display:flex;flex-direction:column;gap:5px;">
+        <div class="progress-head"><span id="exp-prog-label">準備中...</span><span id="exp-prog-count" class="mono">0 / 0</span></div>
+        <div class="progress-track"><div id="exp-prog-fill" class="progress-fill"></div></div>
+      </div>
+      <div id="export-done" class="export-done-box hidden">
+        <div id="export-done-text"></div>
+        <button id="export-open-dir" class="btn btn-sm">出力フォルダを開く</button>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="export-cancel" class="btn">閉じる</button>
+      <button id="export-submit" class="btn btn-primary">書き出しを開始</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+(() => {
+  const TOKEN = document.querySelector('meta[name="scan-it-token"]').content;
+  const PLATFORM = document.querySelector('meta[name="scan-it-platform"]').content;
+
+  const state = {
+    health: null,
+    projects: [],
+    currentProjectId: null,
+    currentMeta: null,
+    pages: [],
+    selectedPageId: null,
+    filter: "all",
+    busy: false,
+    pendingImportPaths: [],
+    pendingImportProbe: null,
+    lastExportPath: "",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function toast(msg, ms = 2800) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), ms);
+  }
+
+  function imgUrl(filePath, cacheKey = "") {
+    if (!filePath) return "";
+    const u = `/api/image?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(TOKEN)}`;
+    return cacheKey ? `${u}&v=${encodeURIComponent(cacheKey)}` : u;
+  }
+
+  async function apiPost(url, body = {}) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ScanIt-Token": TOKEN },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || "API Error");
+    return data;
+  }
+
+  async function rpc(method, params = {}) {
+    const data = await apiPost("/api/rpc", { method, params });
+    return data.result;
+  }
+
+  async function rpcStream(method, params, onEvent) {
+    const res = await fetch("/api/rpc-stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ScanIt-Token": TOKEN },
+      body: JSON.stringify({ method, params }),
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    let finalResult = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const obj = JSON.parse(line);
+        if (obj.event) onEvent(obj);
+        else if (obj.ok === true) finalResult = obj.result;
+        else if (obj.ok === false) throw new Error(obj.error || "Engine error");
+      }
+    }
+    return finalResult;
+  }
+
+  function setProgress(label, done, total) {
+    $("progress-wrap").classList.remove("hidden");
+    $("progress-label").textContent = label;
+    $("progress-count").textContent = `${done} / ${total}`;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    $("progress-fill").style.width = `${pct}%`;
+  }
+  function hideProgress() { $("progress-wrap").classList.add("hidden"); }
+
+  function renderSpecFooter() {
+    const h = state.health;
+    if (!h) return;
+    $("spec-platform").textContent = h.platform === "win32" ? "WIN" : (h.platform === "darwin" ? "MAC" : h.platform.toUpperCase());
+    $("spec-mem").textContent = h.phys_footprint_mb >= 0 ? `${h.phys_footprint_mb} MB` : "— MB";
+    const led = $("led-ocr");
+    if (h.ndlocr_available) {
+      led.className = "led-dot ok";
+      $("spec-ocr-label").textContent = "NDLOCR V2";
+    } else {
+      led.className = "led-dot warn";
+      $("spec-ocr-label").textContent = "NO NDLOCR";
+    }
+  }
+
+  function renderProjects() {
+    $("proj-count").textContent = state.projects.length;
+    const list = $("project-list");
+    list.innerHTML = "";
+    if (!state.projects.length) {
+      list.innerHTML = `<div style="padding:18px 16px;font-size:11.5px;color:var(--ink-muted);">書籍がまだありません</div>`;
+      return;
+    }
+    for (const p of state.projects) {
+      const btn = document.createElement("button");
+      btn.className = "proj-item" + (p.project_id === state.currentProjectId ? " active" : "");
+      const warnHtml = p.needs_review_count > 0 ? `<span class="badge-warn">要確認 ${p.needs_review_count}</span>` : "";
+      btn.innerHTML = `
+        <div class="proj-name">${escapeHtml(p.title)}</div>
+        <div class="proj-meta mono"><span>${p.page_count}P</span><span>${p.writing_mode === "vertical" ? "縦書" : "横書"}</span>${warnHtml}</div>
+      `;
+      btn.addEventListener("click", () => openProject(p.project_id));
+      list.appendChild(btn);
+    }
+  }
+
+  function visiblePages() {
+    return state.filter === "review" ? state.pages.filter((p) => p.needs_review) : state.pages;
+  }
+
+  function selectedPage() {
+    return state.pages.find((p) => p.id === state.selectedPageId) || null;
+  }
+
+  function renderMain() {
+    const hasProj = !!state.currentProjectId;
+    $("empty-stage").classList.toggle("hidden", hasProj);
+    $("grid-scroll").classList.toggle("hidden", !hasProj);
+    $("filter-seg").classList.toggle("hidden", !hasProj);
+    $("btn-export").classList.toggle("hidden", !hasProj);
+    const hasPending = hasProj && state.pages.some((p) => p.status !== "done");
+    $("btn-run-batch").classList.toggle("hidden", !hasPending);
+
+    if (!hasProj) {
+      $("doc-title").textContent = "Scan It!";
+      $("doc-meta").textContent = "";
+      $("app").classList.add("no-inspector");
+      return;
+    }
+
+    $("doc-title").textContent = state.currentMeta?.title || state.currentProjectId;
+    const revCnt = state.pages.filter((p) => p.needs_review).length;
+    $("review-count").textContent = revCnt;
+    $("doc-meta").textContent = `${state.pages.length}P · ${state.currentMeta?.writing_mode === "vertical" ? "縦書き" : "横書き"}`;
+
+    $("filter-seg").querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.filter === state.filter);
+    });
+
+    const grid = $("proof-grid");
+    grid.innerHTML = "";
+    const pages = visiblePages();
+    for (const p of pages) {
+      const cell = document.createElement("div");
+      cell.className = "page-cell" + (p.id === state.selectedPageId ? " selected" : "");
+      const thumbSrc = imgUrl(p.thumb_path || p.oriented_source_path || p.staged_path, p.updated_at);
+      const badge = p.needs_review
+        ? `<span class="pill warn">要確認</span>`
+        : (p.is_color ? `<span class="pill color">COLOR</span>` : `<span class="pill">GRAY</span>`);
+      const ocrPill = p.has_ocr ? `<span class="pill ocr">OCR</span>` : "";
+      cell.innerHTML = `
+        <div class="thumb-box"><img loading="lazy" src="${thumbSrc}" alt="p${p.page_index + 1}" /></div>
+        <div class="cell-foot mono">
+          <span class="cell-idx">${String(p.page_index + 1).padStart(3, "0")}</span>
+          <span style="display:flex;gap:3px;">${ocrPill}${badge}</span>
+        </div>
+      `;
+      cell.addEventListener("click", () => {
+        state.selectedPageId = p.id;
+        renderMain();
+        renderInspector();
+      });
+      cell.addEventListener("dblclick", () => {
+        state.selectedPageId = p.id;
+        openCurveEditor();
+      });
+      grid.appendChild(cell);
+    }
+    renderInspector();
+  }
+
+  function renderInspector() {
+    const p = selectedPage();
+    $("app").classList.toggle("no-inspector", !p);
+    if (!p) return;
+    $("insp-page-num").textContent = `PAGE ${String(p.page_index + 1).padStart(3, "0")}`;
+    const previewSrc = imgUrl(p.rendered_path || p.oriented_source_path || p.staged_path, p.updated_at);
+    const toneMode = (p.overrides && p.overrides.tone_mode) || "auto";
+    const reasonsHtml = p.needs_review && p.review_reasons?.length
+      ? `<div class="review-box"><strong>要確認:</strong> ${p.review_reasons.map(escapeHtml).join(" / ")}</div>`
+      : "";
+
+    $("insp-body").innerHTML = `
+      <div class="insp-preview"><img src="${previewSrc}" alt="preview" /></div>
+      ${reasonsHtml}
+      <div class="kv-grid mono">
+        <div class="kv"><span class="kv-k">DEWARP</span><span class="kv-v">${escapeHtml(p.dewarp_mode || "—")}</span></div>
+        <div class="kv"><span class="kv-k">CURVATURE</span><span class="kv-v">${Number(p.curvature_score || 0).toFixed(3)}</span></div>
+        <div class="kv"><span class="kv-k">ROTATION</span><span class="kv-v">${p.rotation_deg || 0}°</span></div>
+        <div class="kv"><span class="kv-k">COLOR</span><span class="kv-v">${p.is_color ? "COLOR" : "GRAY"}</span></div>
+      </div>
+      <div>
+        <span class="field-label">トーン補正</span>
+        <div class="seg" style="width:100%;display:grid;grid-template-columns:repeat(4,1fr);">
+          ${[["auto","自動"],["color","カラー"],["gray","グレー"],["bw","白黒"]].map(([k,l]) =>
+            `<button data-tone="${k}" class="${toneMode === k ? "active" : ""}">${l}</button>`
+          ).join("")}
+        </div>
+      </div>
+      <div>
+        <span class="field-label">回転（時計回り / 反時計回り）</span>
+        <div class="btn-row-3">
+          <button id="insp-rot-l" class="btn btn-sm">↺ 90°</button>
+          <button id="insp-rot-r" class="btn btn-sm">↻ 90°</button>
+          <button id="insp-rot-180" class="btn btn-sm">180°</button>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;">
+        <button id="insp-curve-btn" class="btn btn-primary btn-block">6点カーブ補正を開く <span class="keycap" style="background:rgba(255,255,255,0.18);color:#fff;border-color:rgba(255,255,255,0.35);">Enter</span></button>
+        <button id="insp-replace-btn" class="btn btn-block">このページを差し替え...</button>
+      </div>
+    `;
+
+    $("insp-body").querySelectorAll("[data-tone]").forEach((btn) => {
+      btn.addEventListener("click", () => replayCurrentPage({ tone_mode: btn.dataset.tone }));
+    });
+    $("insp-rot-l").addEventListener("click", () => rotateCurrentPage(-90));
+    $("insp-rot-r").addEventListener("click", () => rotateCurrentPage(90));
+    $("insp-rot-180").addEventListener("click", () => rotateCurrentPage(180));
+    $("insp-curve-btn").addEventListener("click", openCurveEditor);
+    $("insp-replace-btn").addEventListener("click", replaceCurrentPage);
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  async function refreshHealthAndProjects() {
+    try {
+      state.health = await rpc("health");
+      renderSpecFooter();
+      const res = await rpc("list_projects");
+      state.projects = res.projects || [];
+      renderProjects();
+    } catch (e) {
+      toast("エンジン接続エラー: " + e.message, 4000);
+    }
+  }
+
+  async function openProject(projectId) {
+    const res = await rpc("get_project", { project_id: projectId });
+    state.currentProjectId = res.project_id;
+    state.currentMeta = res.meta || {};
+    state.pages = res.pages || [];
+    state.selectedPageId = state.pages[0]?.id || null;
+    state.filter = "all";
+    renderProjects();
+    renderMain();
+  }
+
+  async function startImportFlow(paths) {
+    if (!paths || !paths.length) return;
+    state.pendingImportPaths = paths;
+    $("import-modal").classList.remove("hidden");
+    $("import-summary").textContent = "写真を解析中...";
+    $("import-submit").disabled = true;
+    try {
+      const probe = await rpc("probe_photos", { paths });
+      state.pendingImportProbe = probe;
+      const firstPath = probe.sorted_paths?.[0] || paths[0];
+      const parts = firstPath.split(/[\\/]/);
+      const folderName = parts.length >= 2 ? parts[parts.length - 2] : "Scanned Book";
+      $("imp-title").value = folderName;
+      $("imp-writing").value = probe.writing_mode || "horizontal";
+      $("imp-binding").value = probe.binding_direction || "l2r";
+      $("imp-layout").value = probe.layout || "single";
+      $("imp-preset").value = probe.page_size_preset || "auto";
+      $("import-summary").textContent = `写真 ${probe.photo_count} 枚 · 推定 ${probe.estimated_pages} ページ · ${probe.writing_mode === "vertical" ? "縦書き" : "横書き"} / ${probe.layout === "spread" ? "見開き" : "単ページ"}`;
+      $("import-submit").disabled = false;
+    } catch (e) {
+      $("import-summary").textContent = "解析失敗: " + e.message;
+    }
+  }
+
+  async function submitImport() {
+    if (state.busy) return;
+    const paths = state.pendingImportPaths;
+    const probe = state.pendingImportProbe || {};
+    $("import-modal").classList.add("hidden");
+    state.busy = true;
+    try {
+      const created = await rpc("create_project", {
+        paths,
+        title: $("imp-title").value.trim() || "無題の書籍",
+        writing_mode: $("imp-writing").value,
+        binding_direction: $("imp-binding").value,
+        layout: $("imp-layout").value,
+        page_size_preset: $("imp-preset").value,
+        focal_length_norm: probe.focal_length_norm || 1.3,
+      });
+      await openProject(created.project_id);
+      await refreshHealthAndProjects();
+      await runBatchForCurrentProject();
+    } catch (e) {
+      toast("取り込みエラー: " + e.message, 4500);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  async function runBatchForCurrentProject() {
+    if (!state.currentProjectId) return;
+    setProgress("画像を自動補正しています...", 0, state.pages.length);
+    try {
+      await rpcStream("run_batch", { project_id: state.currentProjectId, run_ocr: false }, (ev) => {
+        if (ev.event === "page_done") {
+          setProgress(`ページ補正中 (${ev.done}/${ev.total})`, ev.done, ev.total);
+          const idx = state.pages.findIndex((p) => p.id === ev.page.id);
+          if (idx >= 0) state.pages[idx] = ev.page;
+          renderMain();
+        }
+      });
+      await refreshHealthAndProjects();
+      toast("全ページの自動補正が完了しました");
+    } catch (e) {
+      toast("補正エラー: " + e.message, 4500);
+    } finally {
+      hideProgress();
+    }
+  }
+
+  async function replayCurrentPage(extraOverrides = {}, explicitRot = null) {
+    const p = selectedPage();
+    if (!p || state.busy) return;
+    state.busy = true;
+    try {
+      const merged = { ...(p.overrides || {}), ...extraOverrides };
+      const params = { project_id: state.currentProjectId, page_id: p.id, overrides: merged, re_ocr: false };
+      if (explicitRot !== null) params.rotation_deg = explicitRot;
+      const res = await rpc("replay_page", params);
+      const idx = state.pages.findIndex((x) => x.id === p.id);
+      if (idx >= 0 && res.page) state.pages[idx] = res.page;
+      renderMain();
+      toast("ページを更新しました");
+    } catch (e) {
+      toast("再補正エラー: " + e.message, 4000);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  function rotateCurrentPage(delta) {
+    const p = selectedPage();
+    if (!p) return;
+    const nextRot = ((Number(p.rotation_deg || 0) + delta) % 360 + 360) % 360;
+    replayCurrentPage({ rotation_deg: nextRot }, nextRot);
+  }
+
+  async function replaceCurrentPage() {
+    const p = selectedPage();
+    if (!p || state.busy) return;
+    const d = await apiPost("/api/dialog/open-files", { multiple: false });
+    if (!d.paths || !d.paths.length) return;
+    state.busy = true;
+    try {
+      const res = await rpc("replace_page", {
+        project_id: state.currentProjectId,
+        page_id: p.id,
+        new_source_path: d.paths[0],
+      });
+      const idx = state.pages.findIndex((x) => x.id === p.id);
+      if (idx >= 0 && res.page) state.pages[idx] = res.page;
+      renderMain();
+      toast("ページを差し替えました");
+    } catch (e) {
+      toast("差し替えエラー: " + e.message, 4000);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  // ── 6-Point Curve Editor (matches engine/page_pipeline.py C¹ asymmetric curve) ──
+  const LABELS = ["TL", "TM", "TR", "BL", "BM", "BR"];
+  let ceImg = null;
+  let cePts = [];
+  let ceDragIdx = -1;
+  let ceDrawRect = { x: 0, y: 0, w: 1, h: 1 };
+
+  function defaultSixPoints() {
+    return [[0.06, 0.06], [0.5, 0.06], [0.94, 0.06], [0.06, 0.94], [0.5, 0.94], [0.94, 0.94]];
+  }
+
+  function evalAsymCurve(p0, p1, p2, samples = 48) {
+    const dx = p2[0] - p0[0], dy = p2[1] - p0[1];
+    const len = Math.max(1e-6, Math.hypot(dx, dy));
+    const etx = dx / len, ety = dy / len;
+    const enx = -ety, eny = etx;
+    const rx = p1[0] - p0[0], ry = p1[1] - p0[1];
+    const s = Math.max(0.08, Math.min(0.92, (rx * etx + ry * ety) / len));
+    const h = rx * enx + ry * eny;
+    const pts = [];
+    for (let i = 0; i <= samples; i++) {
+      const u = i / samples;
+      let nOff;
+      if (u <= s) { const r = u / s; nOff = h * (2 * r - r * r); }
+      else { const r = (u - s) / (1 - s); nOff = h * (1 - r * r); }
+      pts.push([p0[0] + u * len * etx + nOff * enx, p0[1] + u * len * ety + nOff * eny]);
+    }
+    return pts;
+  }
+
+  function openCurveEditor() {
+    const p = selectedPage();
+    if (!p) return;
+    const rawPts = (p.overrides?.six_points_norm?.length === 6)
+      ? p.overrides.six_points_norm
+      : (p.six_points_norm?.length === 6 ? p.six_points_norm : defaultSixPoints());
+    cePts = rawPts.map((pt) => [Number(pt[0]), Number(pt[1])]);
+    $("curve-modal").classList.remove("hidden");
+    const src = imgUrl(p.oriented_source_path || p.staged_path, p.updated_at);
+    ceImg = new Image();
+    ceImg.onload = () => drawCurveCanvas();
+    ceImg.src = src;
+  }
+
+  function drawCurveCanvas() {
+    const canvas = $("curve-canvas");
+    const stage = canvas.parentElement;
+    if (!ceImg || !ceImg.naturalWidth) return;
+    const dpr = window.devicePixelRatio || 1;
+    const pad = 24;
+    const availW = Math.max(200, stage.clientWidth - pad * 2);
+    const availH = Math.max(200, stage.clientHeight - pad * 2);
+    const scale = Math.min(availW / ceImg.naturalWidth, availH / ceImg.naturalHeight);
+    const dw = Math.round(ceImg.naturalWidth * scale);
+    const dh = Math.round(ceImg.naturalHeight * scale);
+    canvas.style.width = `${dw}px`;
+    canvas.style.height = `${dh}px`;
+    canvas.width = Math.round(dw * dpr);
+    canvas.height = Math.round(dh * dpr);
+    ceDrawRect = { x: 0, y: 0, w: dw, h: dh };
+
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, dw, dh);
+    ctx.drawImage(ceImg, 0, 0, dw, dh);
+
+    const toPx = (pt) => [pt[0] * dw, pt[1] * dh];
+    const px = cePts.map(toPx);
+    const topCurve = evalAsymCurve(px[0], px[1], px[2]);
+    const botCurve = evalAsymCurve(px[3], px[4], px[5]);
+
+    // Soft translucent mask outside quad
+    ctx.save();
+    ctx.strokeStyle = "#ea580c";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    topCurve.forEach((pt, i) => i ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]));
+    ctx.stroke();
+
+    ctx.beginPath();
+    botCurve.forEach((pt, i) => i ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1]));
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(255,255,255,0.85)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(px[0][0], px[0][1]); ctx.lineTo(px[3][0], px[3][1]);
+    ctx.moveTo(px[2][0], px[2][1]); ctx.lineTo(px[5][0], px[5][1]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Internal horizontal guide lines
+    ctx.strokeStyle = "rgba(234,88,12,0.28)";
+    ctx.lineWidth = 1;
+    for (const f of [0.25, 0.5, 0.75]) {
+      ctx.beginPath();
+      for (let i = 0; i < topCurve.length; i++) {
+        const x = topCurve[i][0] * (1 - f) + botCurve[i][0] * f;
+        const y = topCurve[i][1] * (1 - f) + botCurve[i][1] * f;
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    // Precision reticle handles
+    px.forEach(([x, y], i) => {
+      const active = i === ceDragIdx;
+      ctx.fillStyle = active ? "#ea580c" : "rgba(20,20,22,0.85)";
+      ctx.strokeStyle = active ? "#fff" : "#ea580c";
+      ctx.lineWidth = active ? 2.5 : 2;
+      ctx.beginPath();
+      ctx.arc(x, y, active ? 10 : 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 9px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(LABELS[i], x, y - 13);
+    });
+    ctx.restore();
+  }
+
+  function canvasNormFromEvent(e) {
+    const rect = $("curve-canvas").getBoundingClientRect();
+    return [
+      Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+    ];
+  }
+
+  $("curve-canvas").addEventListener("pointerdown", (e) => {
+    const rect = $("curve-canvas").getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let best = -1, bestD = 22;
+    cePts.forEach((pt, i) => {
+      const d = Math.hypot(pt[0] * rect.width - mx, pt[1] * rect.height - my);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    if (best >= 0) {
+      ceDragIdx = best;
+      $("curve-canvas").setPointerCapture(e.pointerId);
+      drawCurveCanvas();
+    }
+  });
+  $("curve-canvas").addEventListener("pointermove", (e) => {
+    if (ceDragIdx < 0) return;
+    const n = canvasNormFromEvent(e);
+    cePts[ceDragIdx] = n;
+    $("curve-hud").textContent = `${LABELS[ceDragIdx]}  X: ${n[0].toFixed(3)}   Y: ${n[1].toFixed(3)}`;
+    drawCurveCanvas();
+  });
+  $("curve-canvas").addEventListener("pointerup", () => { ceDragIdx = -1; drawCurveCanvas(); });
+  $("curve-reset").addEventListener("click", () => {
+    const p = selectedPage();
+    cePts = (p?.six_points_norm?.length === 6 ? p.six_points_norm : defaultSixPoints()).map((x) => [x[0], x[1]]);
+    drawCurveCanvas();
+  });
+  $("curve-close").addEventListener("click", () => $("curve-modal").classList.add("hidden"));
+  $("curve-cancel").addEventListener("click", () => $("curve-modal").classList.add("hidden"));
+  $("curve-apply").addEventListener("click", async () => {
+    $("curve-modal").classList.add("hidden");
+    await replayCurrentPage({ six_points_norm: cePts.map((pt) => [Number(pt[0].toFixed(5)), Number(pt[1].toFixed(5))]) });
+  });
+  window.addEventListener("resize", () => { if (!$("curve-modal").classList.contains("hidden")) drawCurveCanvas(); });
+
+  // ── Export Modal ──
+  function openExportModal() {
+    if (!state.currentProjectId) return;
+    $("exp-title").value = state.currentMeta?.title || state.currentProjectId;
+    const sel = $("exp-engine");
+    const isMac = state.health?.vision_available;
+    sel.innerHTML = isMac
+      ? `<option value="best">最高精度ハイブリッド (Vision + NDLOCR v2)</option><option value="ndlocr">NDLOCR-Lite ver.2 (表対応)</option><option value="vision">Apple Vision 単体</option>`
+      : `<option value="best">NDLOCR-Lite ver.2 (高精度・表対応)</option>`;
+    $("export-progress").classList.add("hidden");
+    $("export-done").classList.add("hidden");
+    $("export-submit").disabled = false;
+    $("export-modal").classList.remove("hidden");
+  }
+
+  async function runExport() {
+    if (state.busy || !state.currentProjectId) return;
+    state.busy = true;
+    $("export-submit").disabled = true;
+    $("export-progress").classList.remove("hidden");
+    $("export-done").classList.add("hidden");
+    $("exp-prog-label").textContent = "OCR・PDF構築を準備中...";
+    $("exp-prog-count").textContent = `0 / ${state.pages.length}`;
+    $("exp-prog-fill").style.width = "0%";
+    try {
+      const params = {
+        project_id: state.currentProjectId,
+        title: $("exp-title").value.trim() || state.currentProjectId,
+        ocr_engine: $("exp-engine").value,
+        normalize_variants: $("exp-norm").checked,
+        include_outlines: $("exp-outlines").checked,
+        export_markdown: $("exp-md").checked,
+        auto_slim: $("exp-slim").checked,
+      };
+      if ($("exp-dir").value.trim()) params.output_dir = $("exp-dir").value.trim();
+
+      const res = await rpcStream("export_book", params, (ev) => {
+        if (ev.event === "ocr_progress") {
+          const pct = ev.total > 0 ? Math.round((ev.done / ev.total) * 100) : 0;
+          $("exp-prog-label").textContent = ev.cached ? `OCRキャッシュ利用中 (${ev.done}/${ev.total})` : `OCR認識中 (${ev.done}/${ev.total})`;
+          $("exp-prog-count").textContent = `${ev.done} / ${ev.total}`;
+          $("exp-prog-fill").style.width = `${pct}%`;
+        }
+      });
+      const pdfPath = res?.pdf?.output_path || "";
+      const mdPath = res?.markdown?.output_path || "";
+      const sizeMb = ((res?.pdf?.size_bytes || 0) / (1024 * 1024)).toFixed(2);
+      state.lastExportPath = pdfPath || mdPath;
+      $("export-done-text").innerHTML = `<strong>書き出し完了 (${sizeMb} MB)</strong><div class="mono" style="font-size:10.5px;word-break:break-all;">${escapeHtml(pdfPath)}${mdPath ? "<br>" + escapeHtml(mdPath) : ""}</div>`;
+      $("export-done").classList.remove("hidden");
+      await openProject(state.currentProjectId);
+      await refreshHealthAndProjects();
+    } catch (e) {
+      toast("書き出しエラー: " + e.message, 5000);
+    } finally {
+      state.busy = false;
+      $("export-submit").disabled = false;
+    }
+  }
+
+  // ── Wire Controls ──
+  const pickFilesAndImport = async () => {
+    const d = await apiPost("/api/dialog/open-files", { multiple: true });
+    if (d.paths?.length) startImportFlow(d.paths);
+  };
+  const pickFolderAndImport = async () => {
+    const d = await apiPost("/api/dialog/open-folder", { title: "書籍写真が入ったフォルダを選択" });
+    if (d.path) startImportFlow([d.path]);
+  };
+
+  $("btn-import-files").addEventListener("click", pickFilesAndImport);
+  $("empty-btn-files").addEventListener("click", pickFilesAndImport);
+  $("btn-import-folder").addEventListener("click", pickFolderAndImport);
+  $("empty-btn-folder").addEventListener("click", pickFolderAndImport);
+  $("import-close").addEventListener("click", () => $("import-modal").classList.add("hidden"));
+  $("import-cancel").addEventListener("click", () => $("import-modal").classList.add("hidden"));
+  $("import-submit").addEventListener("click", submitImport);
+
+  $("btn-run-batch").addEventListener("click", runBatchForCurrentProject);
+  $("btn-export").addEventListener("click", openExportModal);
+  $("export-close").addEventListener("click", () => $("export-modal").classList.add("hidden"));
+  $("export-cancel").addEventListener("click", () => $("export-modal").classList.add("hidden"));
+  $("export-submit").addEventListener("click", runExport);
+  $("exp-pick-dir").addEventListener("click", async () => {
+    const d = await apiPost("/api/dialog/select-output-dir", {});
+    if (d.path) $("exp-dir").value = d.path;
+  });
+  $("export-open-dir").addEventListener("click", async () => {
+    if (state.lastExportPath) await apiPost("/api/reveal-path", { path: state.lastExportPath });
+  });
+
+  $("filter-seg").querySelectorAll("button").forEach((b) => {
+    b.addEventListener("click", () => { state.filter = b.dataset.filter; renderMain(); });
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target.tagName || "").toLowerCase();
+    const inInput = tag === "input" || tag === "select" || tag === "textarea";
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "i") { e.preventDefault(); pickFilesAndImport(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e") { e.preventDefault(); openExportModal(); return; }
+    if (inInput) return;
+    if (e.key === "Escape") {
+      $("curve-modal").classList.add("hidden");
+      $("export-modal").classList.add("hidden");
+      $("import-modal").classList.add("hidden");
+      return;
+    }
+    const pages = visiblePages();
+    const idx = pages.findIndex((p) => p.id === state.selectedPageId);
+    if (e.key === "ArrowRight" && idx >= 0 && idx < pages.length - 1) {
+      state.selectedPageId = pages[idx + 1].id; renderMain();
+    } else if (e.key === "ArrowLeft" && idx > 0) {
+      state.selectedPageId = pages[idx - 1].id; renderMain();
+    } else if (e.key.toLowerCase() === "r" && idx >= 0) {
+      rotateCurrentPage(90);
+    } else if (e.key === "Enter" && idx >= 0 && $("curve-modal").classList.contains("hidden") && $("export-modal").classList.contains("hidden") && $("import-modal").classList.contains("hidden")) {
+      openCurveEditor();
+    }
+  });
+
+  // Boot
+  refreshHealthAndProjects();
+  setTimeout(() => { const s = $("splash"); if (s) s.remove(); }, 1550);
+})();
+</script>
+</body>
+</html>

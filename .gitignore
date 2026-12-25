@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Swift / macOS
+macos-app/.build/
+macos-app/.swiftpm/
+*.app/
+*.dmg
+.DS_Store
+
+# PyInstaller / Build artifacts
+build/
+dist/
+*.zip
+*.egg-info/
+
+# Local temp / scratch
+*.tmp
+*.bak
+*.log
+*.sock

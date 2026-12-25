@@ -1,0 +1,137 @@
+name: Build and Release Scan It!
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            packaging/requirements-core.txt
+            packaging/requirements-macos.txt
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging/requirements-core.txt -r packaging/requirements-macos.txt
+          # Preserve onnxruntime>=1.25 (required for TableCenterNet DeformConv)
+          python -m pip install --no-deps ndlocr-lite==2.0.0
+
+      - name: Build macOS standalone .app and .dmg
+        run: |
+          PYTHON_BIN="$(which python)" bash packaging/build_macos.sh
+
+      - name: Verify DMG artifact
+        run: |
+          ls -lh dist/ScanIt-macOS-*.dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/ScanIt-macOS-*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            packaging/requirements-core.txt
+            packaging/requirements-windows.txt
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging/requirements-core.txt -r packaging/requirements-windows.txt
+          # Preserve onnxruntime>=1.25 (required for TableCenterNet DeformConv)
+          python -m pip install --no-deps ndlocr-lite==2.0.0
+
+      - name: Build Windows standalone executable (PyInstaller)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm packaging/scan_it_windows.spec
+
+      - name: Smoke-test Windows binary
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\ScanIt\ScanIt.exe" -ArgumentList "--smoke-test" -Wait -PassThru -RedirectStandardOutput "smoke.out" -RedirectStandardError "smoke.err"
+          if (Test-Path "smoke.out") { Get-Content "smoke.out" }
+          if (Test-Path "smoke.err") { Get-Content "smoke.err" }
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\ScanIt\*" -DestinationPath "dist\ScanIt-Windows-x64.zip" -Force
+          Get-Item "dist\ScanIt-Windows-x64.zip" | Select-Object Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: dist/ScanIt-Windows-x64.zip
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-zip
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Scan It! ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## Scan It! ${{ github.ref_name }}
+
+            お使いのOSに合わせてダウンロードしてください（Pythonのインストール不要）。
+
+            - **macOS (Apple Silicon / M1〜M4)**: `ScanIt-macOS-arm64.dmg`
+              - 初回起動時に警告が出た場合は、ターミナルで `xattr -cr "/Applications/Scan It!.app"` を1回実行してください。
+            - **Windows (64-bit / Win10・11)**: `ScanIt-Windows-x64.zip`
+              - ZIPを展開して `ScanIt.exe` を実行してください（SmartScreenが出たら「詳細情報」→「実行」）。
+
+            ※ 初回処理時に `UVDoc` および `NDLOCR-Lite ver.2` モデルが自動ダウンロードされます。
+          files: |
+            release-assets/*.dmg
+            release-assets/*.zip
