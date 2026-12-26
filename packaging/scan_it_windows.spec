@@ -54,7 +54,7 @@ hiddenimports = [
 for pkg in ("reading_order", "optional_features"):
     hiddenimports += collect_submodules(pkg)
 
-for pkg in ("onnxruntime", "pikepdf", "pillow_heif", "lxml", "webview"):
+for pkg in ("onnxruntime", "pikepdf", "pillow_heif", "lxml", "webview", "pythonnet", "clr_loader"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

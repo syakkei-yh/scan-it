@@ -408,8 +408,20 @@ def make_handler(state: DesktopAppState):
     return ScanItRequestHandler
 
 
+def _configure_safe_stdio() -> None:
+    """Prevent UnicodeEncodeError on Japanese Windows (cp932) when stdout/stderr prints UTF-8 text."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> None:
     multiprocessing.freeze_support()
+    _configure_safe_stdio()
     if "--smoke-test" in sys.argv:
         sys.exit(_run_smoke_test())
 
@@ -445,10 +457,20 @@ def main() -> None:
                 webview.start()
         else:
             webview.start(**kwargs)
-    except Exception:
+    except Exception as exc:
+        # Log startup fallback reason without ever crashing on cp932 consoles or console=False
+        try:
+            log_path = state.handler.projects_root.parent / "startup_fallback.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(f"pywebview fallback: {type(exc).__name__}: {exc}\n", encoding="utf-8")
+        except Exception:
+            pass
         # Fallback: open in default browser and keep server alive until interrupted
         webbrowser.open(url)
-        print(f"Scan It! running at {url} — Press Ctrl+C to quit.", flush=True)
+        try:
+            print(f"Scan It! running at {url} - Close window or press Ctrl+C to quit.", flush=True)
+        except Exception:
+            pass
         try:
             server_thread.join()
         except KeyboardInterrupt:
