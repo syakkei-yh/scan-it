@@ -1,0 +1,177 @@
+name: Windows Release E2E Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to verify (e.g. v1.1.2)"
+        required: false
+        default: "v1.1.2"
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (for test image generation & assertions)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            packaging/requirements-core.txt
+            packaging/requirements-windows.txt
+
+      - name: Install Python deps for full E2E pipeline test
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging/requirements-core.txt -r packaging/requirements-windows.txt
+          python -m pip install --no-deps ndlocr-lite==2.0.0
+
+      - name: Download & extract released ScanIt-Windows-x64.zip into Japanese path
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'v1.1.2' }}
+        run: |
+          $dest = "C:\scan_it_テスト\ScanIt"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          gh release download $TAG -p "ScanIt-Windows-x64.zip" -D "C:\scan_it_テスト" --clobber
+          Expand-Archive -Path "C:\scan_it_テスト\ScanIt-Windows-x64.zip" -DestinationPath $dest -Force
+          Get-ChildItem $dest | Select-Object Name, Length
+
+      - name: Test 1 - Frozen ScanIt.exe --smoke-test under cp932
+        shell: pwsh
+        run: |
+          $env:PYTHONIOENCODING = ""
+          $env:PYTHONUTF8 = "0"
+          $exe = "C:\scan_it_テスト\ScanIt\ScanIt.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -WorkingDirectory "C:\scan_it_テスト\ScanIt" -Wait -PassThru -RedirectStandardOutput "smoke_jp.out" -RedirectStandardError "smoke_jp.err"
+          Write-Host "ExitCode: $($p.ExitCode)"
+          if (Test-Path "smoke_jp.out") { Write-Host "STDOUT:"; Get-Content "smoke_jp.out" }
+          if (Test-Path "smoke_jp.err") { Write-Host "STDERR:"; Get-Content "smoke_jp.err" }
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
+
+      - name: Test 2 - Verify pythonnet / clr_loader import inside Japanese path & cp932
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "0"
+          python -c @"
+          import sys, shutil
+          print('Python:', sys.version)
+          print('stdout encoding:', sys.stdout.encoding)
+          import clr
+          import webview
+          import webview.platforms.winforms
+          print('clr / webview.platforms.winforms imported OK')
+          "@
+
+      - name: Test 3 - Verify pywebview startup & fallback behavior of frozen ScanIt.exe
+        shell: pwsh
+        run: |
+          $exe = "C:\scan_it_テスト\ScanIt\ScanIt.exe"
+          $p = Start-Process -FilePath $exe -WorkingDirectory "C:\scan_it_テスト\ScanIt" -PassThru
+          Start-Sleep -Seconds 8
+          $alive = -not $p.HasExited
+          Write-Host "ScanIt.exe still running after 8s: $alive (ExitCode if exited: $(if ($p.HasExited) { $p.ExitCode } else { 'running' }))"
+          $log = Join-Path $env:LOCALAPPDATA "ScanIt\startup_fallback.log"
+          if (Test-Path $log) {
+            Write-Host "startup_fallback.log FOUND:"
+            Get-Content $log
+          } else {
+            Write-Host "startup_fallback.log not created (WebView started without fallback!)"
+          }
+          if (-not $p.HasExited) {
+            Stop-Process -Id $p.Id -Force
+          }
+
+      - name: Test 4 - Full book processing pipeline on Windows (Single + Spread + UVDoc + PDF Export)
+        shell: pwsh
+        run: |
+          python -c @"
+          import sys, tempfile, json
+          from pathlib import Path
+          import cv2, numpy as np
+          from PIL import Image, ImageDraw
+          sys.path.insert(0, '.')
+          from engine.ipc_server import BookEngineHandler
+          from engine.page_pipeline import PageProcessConfig, process_single_page
+
+          def make_book_page(path, is_spread=False):
+              w, h = (2000, 1400) if is_spread else (1200, 1600)
+              canvas = np.full((h, w, 3), (38, 36, 34), dtype=np.uint8)
+              x0, x1 = int(w*0.08), int(w*0.92)
+              y0, y1 = int(h*0.08), int(h*0.92)
+              pw, ph = x1-x0, y1-y0
+              pil = Image.new('RGB', (pw, ph), (244, 240, 232))
+              draw = ImageDraw.Draw(pil)
+              for r in range(14):
+                  yy = 60 + r * (ph // 16)
+                  if is_spread:
+                      mid = pw // 2
+                      draw.rectangle([60, yy, mid - 25, yy + 16], fill=(25,25,25))
+                      draw.rectangle([mid + 25, yy, pw - 60, yy + 16], fill=(25,25,25))
+                  else:
+                      draw.rectangle([80, yy, pw - 80, yy + 18], fill=(25,25,25))
+              canvas[y0:y1, x0:x1] = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+              ok, buf = cv2.imencode('.jpg', canvas, [cv2.IMWRITE_JPEG_QUALITY, 92])
+              assert ok
+              path.write_bytes(buf.tobytes())
+
+          with tempfile.TemporaryDirectory(prefix='scanit_e2e_日本語_') as tmp:
+              t = Path(tmp)
+              img_s = t / 'single_01.jpg'
+              img_sp = t / 'spread_01.jpg'
+              make_book_page(img_s, False)
+              make_book_page(img_sp, True)
+
+              hnd = BookEngineHandler(projects_root=t / 'projects')
+              events = []
+              print('HEALTH:', hnd.dispatch('health', {}, events.append))
+
+              # Single page end-to-end (including UVDoc auto-download + crop + dewarp + tone)
+              ps = hnd.dispatch('create_project', {
+                  'paths': [str(img_s)],
+                  'title': 'WinTestSingle',
+                  'writing_mode': 'horizontal',
+                  'binding_direction': 'l2r',
+                  'layout': 'single',
+                  'page_size_preset': 'a5',
+              }, events.append)
+              res_s = hnd.dispatch('run_batch', {'project_id': ps['project_id']}, events.append)
+              print('SINGLE BATCH:', res_s)
+              assert res_s['error_count'] == 0, f'Single batch errors: {res_s}'
+              exp_s = hnd.dispatch('export_book', {'project_id': ps['project_id'], 'export_markdown': True, 'run_ocr': False}, events.append)
+              pdf_s = Path(exp_s['pdf']['output_path'])
+              assert pdf_s.is_file() and pdf_s.stat().st_size > 1000, f'Bad single PDF: {pdf_s}'
+              print('SINGLE PDF OK:', pdf_s, pdf_s.stat().st_size, 'bytes')
+
+              # Spread end-to-end
+              psp = hnd.dispatch('create_project', {
+                  'paths': [str(img_sp)],
+                  'title': 'WinTestSpread',
+                  'writing_mode': 'horizontal',
+                  'binding_direction': 'l2r',
+                  'layout': 'spread',
+                  'page_size_preset': 'shiroku',
+              }, events.append)
+              res_sp = hnd.dispatch('run_batch', {'project_id': psp['project_id']}, events.append)
+              print('SPREAD BATCH:', res_sp)
+              assert res_sp['error_count'] == 0, f'Spread batch errors: {res_sp}'
+              exp_sp = hnd.dispatch('export_book', {'project_id': psp['project_id'], 'export_markdown': True, 'run_ocr': False}, events.append)
+              pdf_sp = Path(exp_sp['pdf']['output_path'])
+              assert pdf_sp.is_file() and pdf_sp.stat().st_size > 1000, f'Bad spread PDF: {pdf_sp}'
+              print('SPREAD PDF OK:', pdf_sp, pdf_sp.stat().st_size, 'bytes')
+
+              print('ALL WINDOWS E2E TESTS PASSED!')
+          "@
+
+      - name: Test 5 - Run finger_remover unit tests on Windows
+        shell: pwsh
+        run: python tests/test_finger_remover.py
