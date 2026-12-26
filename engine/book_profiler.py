@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from .aglaia_plugins.physical_paper_detector import detect_spread_gutter_x
-from .image_io import collect_and_sort_photos, estimate_normalized_focal_length, load_image_bgr
+from .image_io import collect_and_sort_photos_with_skipped, estimate_normalized_focal_length, load_image_bgr
 from .page_pipeline import BOOK_SIZE_PRESETS_MM
 
 
@@ -47,8 +47,12 @@ def _closest_trim_preset(aspect_w_over_h: float) -> str:
 
 def probe_book_profile(paths: Sequence[Path], max_samples: int = 5) -> dict[str, Any]:
     """Inspect up to max_samples photos to pre-fill the Import Confirmation Card."""
-    metas = collect_and_sort_photos(paths)
+    metas, skipped = collect_and_sort_photos_with_skipped(paths)
     if not metas:
+        if skipped:
+            raise ValueError(
+                f"読み込める画像ファイルがありませんでした（破損・未ダウンロード等のファイル {len(skipped)} 件を除外）。"
+            )
         raise ValueError("対応する画像ファイルが見つかりませんでした。")
 
     # Skip the very first photo if >= 3 photos (often a cover page) when estimating body layout
@@ -98,4 +102,6 @@ def probe_book_profile(paths: Sequence[Path], max_samples: int = 5) -> dict[str,
         "focal_length_norm": round(focal_norm, 3),
         "vertical_score": round(med_v_score, 3),
         "sorted_paths": [str(m.path) for m in metas],
+        "skipped_count": len(skipped),
+        "skipped_files": [p.name for p in skipped[:10]],
     }

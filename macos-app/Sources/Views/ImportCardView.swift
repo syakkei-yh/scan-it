@@ -7,10 +7,13 @@ struct ImportCardView: View {
     let probe: ProbeResult
 
     @State private var title: String
+    @State private var bookProfile: BookProfilePreset
     @State private var writingMode: String
     @State private var bindingDirection: String
     @State private var layout: String
     @State private var pageSizePreset: String
+    @State private var toneMode: String
+    @State private var removeFingers: Bool = true
 
     private let sizePresets: [(id: String, short: String, dims: String)] = [
         ("auto", "AUTO", "自動統一"),
@@ -24,11 +27,32 @@ struct ImportCardView: View {
 
     init(probe: ProbeResult, defaultTitle: String) {
         self.probe = probe
+        let initialProfile: BookProfilePreset = {
+            if probe.layout == "single" {
+                return .single_sheet
+            }
+            if probe.writing_mode == "vertical" {
+                return .novel
+            }
+            return .reference
+        }()
         _title = State(initialValue: defaultTitle)
+        _bookProfile = State(initialValue: initialProfile)
         _writingMode = State(initialValue: probe.writing_mode)
         _bindingDirection = State(initialValue: probe.binding_direction)
         _layout = State(initialValue: probe.layout)
         _pageSizePreset = State(initialValue: probe.page_size_preset)
+        _toneMode = State(initialValue: initialProfile.defaultToneMode)
+    }
+
+    private func applyProfile(_ preset: BookProfilePreset) {
+        withAnimation(SwissMotion.resolve(SwissMotion.detent, reduceMotion: reduceMotion)) {
+            bookProfile = preset
+            writingMode = preset.defaultWritingMode
+            bindingDirection = preset.defaultBindingDirection
+            layout = preset.defaultLayout
+            toneMode = preset.defaultToneMode
+        }
     }
 
     var body: some View {
@@ -43,9 +67,14 @@ struct ImportCardView: View {
                     Text("取り込み設定の確認")
                         .font(SwissType.ui(15, weight: .semibold))
                         .foregroundStyle(p.inkPrimary)
-                    Text("原本は複製せずゼロコピー参照で管理します")
+                    Text("元の写真ファイルをそのまま参照するため、保存容量を増やしません")
                         .font(SwissType.ui(11))
                         .foregroundStyle(p.inkSecondary)
+                    if let skipped = probe.skipped_count, skipped > 0 {
+                        Text("※ 読み込めない画像 \(skipped) 枚（破損・未ダウンロード等）を自動除外しました")
+                            .font(SwissType.ui(11, weight: .medium))
+                            .foregroundStyle(Color.orange)
+                    }
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
@@ -53,9 +82,8 @@ struct ImportCardView: View {
                         .font(SwissType.monoDigits(22, weight: .bold))
                         .foregroundStyle(p.inkPrimary)
                         .contentTransition(.numericText())
-                    Text("EST. PAGES")
-                        .font(SwissType.monoLabel(8.5, weight: .semibold))
-                        .tracking(1.0)
+                    Text("予想ページ数")
+                        .font(SwissType.ui(9, weight: .semibold))
                         .foregroundStyle(p.inkTertiary)
                 }
             }
@@ -78,6 +106,50 @@ struct ImportCardView: View {
                         .padding(.vertical, 7)
                         .background(p.cardBg)
                         .overlay(Rectangle().stroke(p.ruleLine, lineWidth: 1))
+                }
+
+                // Book Profile selector (4 presets)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("BOOK PROFILE / 書籍タイプ")
+                        .font(SwissType.monoLabel(9.5, weight: .semibold))
+                        .foregroundStyle(p.inkTertiary)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                        ForEach(BookProfilePreset.allCases) { preset in
+                            let selected = (bookProfile == preset)
+                            Button {
+                                applyProfile(preset)
+                            } label: {
+                                HStack(spacing: 9) {
+                                    Image(systemName: preset.iconName)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(selected ? .white : p.signalOrange)
+                                        .frame(width: 20)
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        Text(preset.title)
+                                            .font(SwissType.ui(11.5, weight: .semibold))
+                                            .foregroundStyle(selected ? .white : p.inkPrimary)
+                                            .lineLimit(1)
+                                        Text(preset.subtitle)
+                                            .font(SwissType.ui(9.5))
+                                            .foregroundStyle(selected ? Color.white.opacity(0.84) : p.inkSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 3)
+                                        .fill(selected ? p.signalOrange : p.cardBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 3)
+                                        .stroke(selected ? p.signalOrange : p.ruleLine, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
 
                 // Live mini book orientation diagram + controls
@@ -121,19 +193,37 @@ struct ImportCardView: View {
                     }
                 }
 
-                // Shooting layout
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("CAPTURE / 撮影スタイル")
-                        .font(SwissType.monoLabel(9, weight: .semibold))
-                        .foregroundStyle(p.inkTertiary)
-                    SwissSegmentedControl(
-                        selection: $layout,
-                        options: [
-                            SwissSegmentedOption("single", title: "単ページ撮り (1枚=1頁)"),
-                            SwissSegmentedOption("spread", title: "見開き撮り (自動分割)"),
-                        ],
-                        compact: true
-                    )
+                // Shooting layout & Tone mode
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("CAPTURE / 撮影スタイル")
+                            .font(SwissType.monoLabel(9, weight: .semibold))
+                            .foregroundStyle(p.inkTertiary)
+                        SwissSegmentedControl(
+                            selection: $layout,
+                            options: [
+                                SwissSegmentedOption("single", title: "単ページ (1枚=1頁)"),
+                                SwissSegmentedOption("spread", title: "見開き (自動分割)"),
+                            ],
+                            compact: true
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("TONE / 色味")
+                            .font(SwissType.monoLabel(9, weight: .semibold))
+                            .foregroundStyle(p.inkTertiary)
+                        SwissSegmentedControl(
+                            selection: $toneMode,
+                            options: [
+                                SwissSegmentedOption("auto", title: "自動"),
+                                SwissSegmentedOption("color", title: "カラー"),
+                                SwissSegmentedOption("gray", title: "グレー"),
+                            ],
+                            compact: true
+                        )
+                        .frame(width: 174)
+                    }
                 }
 
                 // Page size preset matrix (Braun-like rectangular keys)
@@ -178,13 +268,31 @@ struct ImportCardView: View {
                         }
                     }
                 }
+
+                Rectangle().fill(p.ruleSubtle).frame(height: 1)
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("FINGER / 指の自動除去")
+                            .font(SwissType.monoLabel(9, weight: .semibold))
+                            .foregroundStyle(p.inkTertiary)
+                        Text("紙端の指・爪・影を検出して紙面色で自動修復（中央ノド側は保護）")
+                            .font(SwissType.ui(11))
+                            .foregroundStyle(p.inkSecondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $removeFingers)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .tint(p.signalOrange)
+                }
             }
             .padding(18)
             .background(p.canvasBg)
 
             Rectangle().fill(p.ruleLine).frame(height: 1)
 
-            HStack {
+            HStack(spacing: 10) {
                 Button("キャンセル") {
                     appState.showImportSheet = false
                 }
@@ -194,18 +302,46 @@ struct ImportCardView: View {
                 Spacer()
 
                 Button {
+                    let cleanTitle = title.isEmpty ? "無題の書籍" : title
                     Task {
                         await appState.createAndRunProject(
-                            title: title.isEmpty ? "無題の書籍" : title,
+                            title: cleanTitle,
                             writingMode: writingMode,
                             bindingDirection: bindingDirection,
                             layout: layout,
-                            pageSizePreset: pageSizePreset
+                            pageSizePreset: pageSizePreset,
+                            removeFingers: removeFingers,
+                            bookProfile: bookProfile.rawValue,
+                            toneMode: toneMode
                         )
                     }
                 } label: {
+                    Text("このまま一括処理を開始")
+                }
+                .buttonStyle(SwissButtonStyle(variant: .secondary))
+                .disabled(appState.isBusy)
+
+                Button {
+                    let cleanTitle = title.isEmpty ? "無題の書籍" : title
+                    let draft = CalibrationDraft(
+                        title: cleanTitle,
+                        writingMode: writingMode,
+                        bindingDirection: bindingDirection,
+                        layout: layout,
+                        pageSizePreset: pageSizePreset,
+                        bookProfile: bookProfile.rawValue,
+                        toneMode: toneMode,
+                        removeFingers: removeFingers,
+                        sampleIndex: -1,
+                        photoCount: probe.photo_count
+                    )
+                    Task {
+                        await appState.startCalibration(draft: draft)
+                    }
+                } label: {
                     HStack(spacing: 7) {
-                        Text("スキャンを開始")
+                        Image(systemName: "viewfinder")
+                        Text("1枚目でキャリブレーションして開始（推奨）")
                         SwissKeycap(text: "↩", onDarkSurface: true)
                     }
                 }
@@ -217,7 +353,7 @@ struct ImportCardView: View {
             .padding(.vertical, 12)
             .background(p.chromeBg.opacity(0.65))
         }
-        .frame(width: 520)
+        .frame(width: 610)
         .background(p.canvasBg)
     }
 

@@ -35,7 +35,7 @@ def evaluate_page_anomaly(
         severity = max(severity, 0.55)
 
     if finger_detected:
-        reasons.append("指・クリップ混入疑い（自動マスク済）")
+        reasons.append("指を自動除去（文字近接・要確認）")
         severity = max(severity, 0.65)
 
     if curvature_score > 0.14:

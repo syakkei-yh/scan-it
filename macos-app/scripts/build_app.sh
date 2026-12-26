@@ -20,6 +20,15 @@ fi
 strip -x "$BIN_PATH" || true
 
 echo "[2/3] Packaging $OUT_APP..."
+PRESERVED_ENGINE_BIN=""
+if [[ -d "$PROJECT_ROOT/dist/scan-it-engine" ]]; then
+  PRESERVED_ENGINE_BIN="$PROJECT_ROOT/dist/scan-it-engine"
+elif [[ -d "$INSTALL_APP/Contents/Resources/engine-bin" ]]; then
+  TMP_ENGINE_BIN="$(mktemp -d)/engine-bin"
+  cp -R "$INSTALL_APP/Contents/Resources/engine-bin" "$TMP_ENGINE_BIN"
+  PRESERVED_ENGINE_BIN="$TMP_ENGINE_BIN"
+fi
+
 rm -rf "$OUT_APP"
 mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
 cp "$BIN_PATH" "$OUT_APP/Contents/MacOS/BookPDFStudio"
@@ -28,15 +37,21 @@ cp "$APP_SRC_DIR/Resources/Info.plist" "$OUT_APP/Contents/Info.plist"
 if [[ -f "$APP_SRC_DIR/Resources/AppIcon.icns" ]]; then
   cp "$APP_SRC_DIR/Resources/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
 fi
-rsync -a \
-  --exclude='__pycache__' \
-  --exclude='*.pyc' \
-  --exclude='*.pyo' \
-  --exclude='.DS_Store' \
-  --exclude='.pytest_cache' \
-  --exclude='*.tmp' \
-  --exclude='*.bak' \
-  "$PROJECT_ROOT/engine/" "$OUT_APP/Contents/Resources/engine/"
+
+if [[ -n "$PRESERVED_ENGINE_BIN" && -x "$PRESERVED_ENGINE_BIN/scan-it-engine" ]]; then
+  cp -R "$PRESERVED_ENGINE_BIN" "$OUT_APP/Contents/Resources/engine-bin"
+  chmod +x "$OUT_APP/Contents/Resources/engine-bin/scan-it-engine"
+else
+  rsync -a \
+    --exclude='__pycache__' \
+    --exclude='*.pyc' \
+    --exclude='*.pyo' \
+    --exclude='.DS_Store' \
+    --exclude='.pytest_cache' \
+    --exclude='*.tmp' \
+    --exclude='*.bak' \
+    "$PROJECT_ROOT/engine/" "$OUT_APP/Contents/Resources/engine/"
+fi
 
 codesign --force --deep --sign - "$OUT_APP" >/dev/null 2>&1 || true
 

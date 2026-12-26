@@ -124,7 +124,7 @@ def estimate_vertical_book_surface(
 
     # Vertical column projection along X to locate text columns and their X-pitch
     col_density = np.mean(ink > 0, axis=0)
-    col_smooth = cv2.GaussianBlur(col_density.reshape(1, -1).astype(np.float32), (1, 11), 0).ravel()
+    col_smooth = cv2.GaussianBlur(col_density.reshape(1, -1).astype(np.float32), (11, 1), 0).ravel()
 
     # Find peaks (vertical text columns)
     thresh = max(0.03, float(np.mean(col_smooth) + 0.35 * np.std(col_smooth)))

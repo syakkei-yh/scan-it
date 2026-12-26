@@ -495,3 +495,67 @@ struct SwissToggleRow: View {
         }
     }
 }
+
+// MARK: - Horizontal Scan It! Brand Wordmark Logo (Toolbar Lockup)
+
+struct ScanItToolbarLogo: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = SwissPalette.forScheme(scheme)
+        let ink = p.inkPrimary.opacity(scheme == .dark ? 0.90 : 0.84)
+        let orange = p.signalOrange.opacity(scheme == .dark ? 0.94 : 0.90)
+
+        HStack(alignment: .top, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(alignment: .firstTextBaseline, spacing: 2.5) {
+                    Text("Scan")
+                        .font(.system(size: 13.5, weight: .bold, design: .default))
+                        .tracking(-0.35)
+                        .foregroundStyle(ink)
+                    HStack(alignment: .center, spacing: 1.5) {
+                        Text("It")
+                            .font(.system(size: 13.5, weight: .bold, design: .default))
+                            .tracking(-0.3)
+                            .foregroundStyle(ink)
+                        // Geometric square-dot exclamation from AppIcon.icns
+                        VStack(spacing: 1.5) {
+                            Path { path in
+                                path.move(to: CGPoint(x: 0.0, y: 0.0))
+                                path.addLine(to: CGPoint(x: 2.8, y: 0.0))
+                                path.addLine(to: CGPoint(x: 2.25, y: 6.4))
+                                path.addLine(to: CGPoint(x: 0.55, y: 6.4))
+                                path.closeSubpath()
+                            }
+                            .fill(orange)
+                            .frame(width: 2.8, height: 6.4)
+
+                            Rectangle()
+                                .fill(orange)
+                                .frame(width: 2.4, height: 2.2)
+                        }
+                        .offset(y: 0.4)
+                    }
+                }
+                // Delicate optical hairline matching AppIcon's center scan line
+                LinearGradient(
+                    colors: [orange.opacity(0.92), orange.opacity(0.45)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(height: 1.0)
+            }
+            .fixedSize(horizontal: true, vertical: true)
+
+            // Subtle Braun-orange indicator dot matching AppIcon top-right
+            Circle()
+                .fill(orange)
+                .frame(width: 3.5, height: 3.5)
+                .padding(.top, 1.0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Scan It!")
+    }
+}

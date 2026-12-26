@@ -22,6 +22,12 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
 
 from .aglaia_plugins.scansnap_tone_renderer import render_scansnap_page
+from .book_boundary_engine import (
+    detect_single_page_six_points,
+    detect_spread_ten_points_v2,
+    dewarp_single_page_from_boundary,
+)
+from .finger_remover import remove_border_fingers
 from .uvdoc_dewarper import auto_orient_page, clean_scansnap_borders_fast, dewarp_uvdoc, rotate_image_cw
 
 # Standard Japanese & international book trim sizes (width_mm, height_mm)
@@ -32,6 +38,58 @@ BOOK_SIZE_PRESETS_MM: dict[str, tuple[float, float]] = {
     "a5": (148.0, 210.0),         # A5 (技術書・参考書標準)
     "b5": (182.0, 257.0),         # B5 (教科書・大判参考書)
     "a4": (210.0, 297.0),         # A4
+}
+
+# Book-type presets bundling writing mode, binding direction, tone, and finger/spread policy
+BOOK_PROFILE_PRESETS: dict[str, dict[str, Any]] = {
+    "reference": {
+        "label": "参考書・単語帳・技術書",
+        "writing_mode": "horizontal",
+        "binding_direction": "l2r",
+        "tone_mode": "auto",
+        "page_size_preset": "auto",
+        "white_clip": 242.0,
+        "black_clip": 16.0,
+        "ink_gamma": 1.06,
+        "remove_fingers": True,
+        "spread_mode": True,
+    },
+    "novel": {
+        "label": "小説・新書・法律書",
+        "writing_mode": "vertical",
+        "binding_direction": "r2l",
+        "tone_mode": "gray",
+        "page_size_preset": "auto",
+        "white_clip": 242.0,
+        "black_clip": 18.0,
+        "ink_gamma": 1.08,
+        "remove_fingers": True,
+        "spread_mode": True,
+    },
+    "magazine": {
+        "label": "問題集・雑誌・図鑑",
+        "writing_mode": "horizontal",
+        "binding_direction": "l2r",
+        "tone_mode": "color",
+        "page_size_preset": "auto",
+        "white_clip": 245.0,
+        "black_clip": 12.0,
+        "ink_gamma": 1.02,
+        "remove_fingers": True,
+        "spread_mode": True,
+    },
+    "single_sheet": {
+        "label": "単ページ・プリント",
+        "writing_mode": "horizontal",
+        "binding_direction": "l2r",
+        "tone_mode": "auto",
+        "page_size_preset": "a4",
+        "white_clip": 244.0,
+        "black_clip": 16.0,
+        "ink_gamma": 1.05,
+        "remove_fingers": True,
+        "spread_mode": False,
+    },
 }
 
 
@@ -47,6 +105,7 @@ class PageProcessConfig:
     white_clip: float = 242.0
     black_clip: float = 16.0
     ink_gamma: float = 1.06
+    remove_fingers: bool = True
 
 
 @dataclass
@@ -63,6 +122,9 @@ class PageProcessResult:
     ink_density: float = 0.0
     edge_residue_ratio: float = 0.0
     auto_rotation_deg: int = 0
+    finger_removed: bool = False
+    finger_area_ratio: float = 0.0
+    finger_near_text: bool = False
     replay_recipe: dict[str, Any] = field(default_factory=dict)
 
 
@@ -269,6 +331,10 @@ def process_single_page(
     manual_six = overrides.get("six_points_norm")
     manual_erase = overrides.get("erase_polys") or []
     tone_mode = str(overrides.get("tone_mode") or config.tone_mode)
+    if "remove_fingers" in overrides and overrides["remove_fingers"] is not None:
+        remove_fingers = bool(overrides["remove_fingers"])
+    else:
+        remove_fingers = bool(config.remove_fingers)
 
     # ── Fast Path: Manual 6-point C¹ zero-overshoot arc-length override (<0.08s replay) ──
     if manual_six is not None and len(manual_six) == 6:
@@ -294,6 +360,16 @@ def process_single_page(
         replayed_bgr = cv2.remap(
             work_bgr, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)
         )
+        # ── Stage B.5: Border-connected finger, nail & contact-shadow removal (before tone whitening) ──
+        finger_removed = False
+        finger_area_ratio = 0.0
+        finger_near_text = False
+        if remove_fingers:
+            f_res = remove_border_fingers(replayed_bgr, binding_side=config.binding_side)
+            replayed_bgr = f_res.image
+            finger_removed = f_res.finger_detected
+            finger_area_ratio = f_res.mask_area_ratio
+            finger_near_text = f_res.near_text
         rendered, is_color, color_score = render_scansnap_page(
             replayed_bgr,
             mode=tone_mode,
@@ -317,28 +393,62 @@ def process_single_page(
             dewarp_mode="manual_6pt",
             curvature_score=curv,
             fallback_used=False,
-            finger_detected=bool(manual_erase),
+            finger_detected=bool(manual_erase) or finger_near_text,
             sharpness_score=sharpness,
             six_points_norm=pts_norm.tolist(),
             ink_density=ink_density,
             edge_residue_ratio=edge_residue_ratio,
             auto_rotation_deg=auto_rot,
+            finger_removed=finger_removed,
+            finger_area_ratio=finger_area_ratio,
+            finger_near_text=finger_near_text,
             replay_recipe={
                 "mode": "manual_6pt",
                 "six_points_norm": pts_norm.tolist(),
                 "tone_mode": tone_mode,
+                "remove_fingers": remove_fingers,
                 "auto_rotation_deg": auto_rot,
             },
         )
 
-    # ── Stage A+B: UVDoc CoreML direct asymmetric 6-point solver + 3D spine un-foreshortening ──
+    # ── Stage A+B: Unified Book Boundary Engine (6-pt physical lock + 3D C¹ line dewarp) ──
+    # Falls back safely to UVDoc direct grid when physical boundary confidence is low.
     work_bgr = _apply_erase_polygons(oriented_bgr, manual_erase) if manual_erase else oriented_bgr
-    uv = dewarp_uvdoc(work_bgr, writing_mode=config.writing_mode)
-    dewarp_mode = "uvdoc_asym6pt_coreml" if "CoreML" in uv.provider else "uvdoc_asym6pt_cpu"
+    eff_binding_side = config.binding_side
+    boundary_used = False
+    try:
+        b_res = detect_single_page_six_points(work_bgr, binding_side=config.binding_side)
+        if b_res.six_points_norm is not None and b_res.confidence >= 0.45:
+            dewarped_bgr, six_pts_norm_out, curvature_out = dewarp_single_page_from_boundary(
+                work_bgr, b_res, writing_mode=config.writing_mode
+            )
+            eff_binding_side = b_res.binding_side or config.binding_side
+            dewarp_mode = "unified_boundary_c1_3d"
+            boundary_used = True
+    except Exception:
+        boundary_used = False
+
+    if not boundary_used:
+        uv = dewarp_uvdoc(work_bgr, writing_mode=config.writing_mode, binding_side=config.binding_side)
+        dewarped_bgr = uv.image
+        six_pts_norm_out = uv.six_points_norm
+        curvature_out = uv.curvature_score
+        dewarp_mode = "uvdoc_asym6pt_coreml" if "CoreML" in uv.provider else "uvdoc_asym6pt_cpu"
+
+    # ── Stage B.5: Border-connected finger, nail & contact-shadow removal (before tone whitening) ──
+    finger_removed = False
+    finger_area_ratio = 0.0
+    finger_near_text = False
+    if remove_fingers:
+        f_res = remove_border_fingers(dewarped_bgr, binding_side=eff_binding_side)
+        dewarped_bgr = f_res.image
+        finger_removed = f_res.finger_detected
+        finger_area_ratio = f_res.mask_area_ratio
+        finger_near_text = f_res.near_text
 
     # ── Stage C: ScanSnap Tone Renderer (#FFFFFF + smooth 8-bit ink + auto color/gray) ──
     rendered, is_color, color_score = render_scansnap_page(
-        uv.image,
+        dewarped_bgr,
         mode=tone_mode,
         white_clip=config.white_clip,
         black_clip=config.black_clip,
@@ -346,7 +456,9 @@ def process_single_page(
     )
 
     # ── Stage D: Fast (<10 ms) outer desk/sleeve & facing-page sliver trim ──
-    rendered = clean_scansnap_borders_fast(rendered, writing_mode=config.writing_mode)
+    rendered = clean_scansnap_borders_fast(
+        rendered, writing_mode=config.writing_mode, binding_side=eff_binding_side
+    )
     ink_density, edge_residue_ratio = _measure_ink_and_edge_residue(rendered)
 
     # ── Uniform Physical Canvas Placement (300 DPI) ──
@@ -360,18 +472,351 @@ def process_single_page(
         is_color=is_color,
         color_score=color_score,
         dewarp_mode=dewarp_mode,
-        curvature_score=uv.curvature_score,
-        fallback_used=False,
-        finger_detected=False,
+        curvature_score=curvature_out,
+        fallback_used=not boundary_used,
+        finger_detected=finger_near_text,
         sharpness_score=sharpness,
-        six_points_norm=uv.six_points_norm,
+        six_points_norm=six_pts_norm_out,
         ink_density=ink_density,
         edge_residue_ratio=edge_residue_ratio,
         auto_rotation_deg=auto_rot,
+        finger_removed=finger_removed,
+        finger_area_ratio=finger_area_ratio,
+        finger_near_text=finger_near_text,
         replay_recipe={
             "mode": dewarp_mode,
-            "six_points_norm": uv.six_points_norm,
+            "six_points_norm": six_pts_norm_out,
             "tone_mode": tone_mode,
+            "remove_fingers": remove_fingers,
             "auto_rotation_deg": auto_rot,
         },
     )
+
+
+def extract_calibration_prior(
+    ten_points_norm: Optional[list[list[float]]],
+    six_points_norm: Optional[list[list[float]]],
+    tone_mode: str,
+    remove_fingers: bool,
+) -> dict[str, Any]:
+    """Extract a compact book-level calibration prior from user-verified geometry for handheld batching."""
+    prior: dict[str, Any] = {
+        "tone_mode": str(tone_mode or "auto"),
+        "remove_fingers": bool(remove_fingers),
+    }
+
+    if ten_points_norm is not None and len(ten_points_norm) == 10:
+        p = np.clip(np.asarray(ten_points_norm, dtype=np.float64).reshape(10, 2), 0.0, 1.0)
+        gx_top = float(p[2, 0])
+        gx_bot = float(p[7, 0])
+        m_left = 0.5 * float(p[0, 0] + p[5, 0])
+        m_right = 1.0 - 0.5 * float(p[4, 0] + p[9, 0])
+        m_top = float(np.mean([p[0, 1], p[2, 1], p[4, 1]]))
+        m_bot = 1.0 - float(np.mean([p[5, 1], p[7, 1], p[9, 1]]))
+
+        la_top = float(p[1, 1] - 0.5 * (p[0, 1] + p[2, 1]))
+        ra_top = float(p[3, 1] - 0.5 * (p[2, 1] + p[4, 1]))
+        la_bot = float(p[6, 1] - 0.5 * (p[5, 1] + p[7, 1]))
+        ra_bot = float(p[8, 1] - 0.5 * (p[7, 1] + p[9, 1]))
+        curvature = 0.25 * (abs(la_top) + abs(ra_top) + abs(la_bot) + abs(ra_bot))
+
+        prior.update(
+            {
+                "gutter_x_top": round(gx_top, 5),
+                "gutter_x_bot": round(gx_bot, 5),
+                "margin_lr": [round(m_left, 5), round(m_right, 5)],
+                "margin_tb": [round(m_top, 5), round(m_bot, 5)],
+                "left_arch_top": round(la_top, 5),
+                "right_arch_top": round(ra_top, 5),
+                "left_arch_bot": round(la_bot, 5),
+                "right_arch_bot": round(ra_bot, 5),
+                "curvature": round(curvature, 5),
+                "ten_points_norm": [[round(float(x), 5), round(float(y), 5)] for x, y in p],
+            }
+        )
+    elif six_points_norm is not None and len(six_points_norm) == 6:
+        p = np.clip(np.asarray(six_points_norm, dtype=np.float64).reshape(6, 2), 0.0, 1.0)
+        m_left = 0.5 * float(p[0, 0] + p[3, 0])
+        m_right = 1.0 - 0.5 * float(p[2, 0] + p[5, 0])
+        a_top = float(p[1, 1] - 0.5 * (p[0, 1] + p[2, 1]))
+        a_bot = float(p[4, 1] - 0.5 * (p[3, 1] + p[5, 1]))
+        curvature = 0.5 * (abs(a_top) + abs(a_bot))
+        prior.update(
+            {
+                "margin_lr": [round(m_left, 5), round(m_right, 5)],
+                "arch_top": round(a_top, 5),
+                "arch_bot": round(a_bot, 5),
+                "curvature": round(curvature, 5),
+                "six_points_norm": [[round(float(x), 5), round(float(y), 5)] for x, y in p],
+            }
+        )
+    return prior
+
+
+def process_spread_ten_points(
+    spread_bgr: np.ndarray,
+    ten_points_norm: list[list[float]],
+    config: PageProcessConfig,
+    *,
+    binding_direction: str = "l2r",
+    manual_overrides: Optional[dict[str, Any]] = None,
+) -> tuple[PageProcessResult, PageProcessResult]:
+    """Dewarp a full upright 2-page spread directly from 10 shared-spine control points.
+
+    Point layout on `spread_bgr`: [TL, TLM, TM, TRM, TR, BL, BLM, BM, BRM, BR]
+      - Left half uses [p[0], p[1], p[2], p[5], p[6], p[7]] (binding_side='right')
+      - Right half uses [p[2], p[3], p[4], p[7], p[8], p[9]] (binding_side='left')
+
+    Remaps directly from full-res `spread_bgr` via `_eval_asym_curve_arclen` (zero gap,
+    zero gutter cutoff, arc-length un-compression near spine), then applies finger removal,
+    ScanSnap tone rendering, spine-protected border cleanup, and uniform canvas placement.
+
+    Returns (first_res, second_res) ordered by `binding_direction`:
+      - 'l2r': (left_res, right_res)
+      - 'r2l': (right_res, left_res)
+    """
+    overrides = manual_overrides or {}
+    pts_in = overrides.get("ten_points_norm") or ten_points_norm
+    if pts_in is None or len(pts_in) != 10:
+        raise ValueError("ten_points_norm must contain exactly 10 [x, y] normalized points")
+
+    rot_deg = int(overrides.get("rotation_deg") or 0) % 360
+    work_spread = rotate_image_cw(spread_bgr, rot_deg) if rot_deg != 0 else spread_bgr
+    manual_erase = overrides.get("erase_polys") or []
+    if manual_erase:
+        work_spread = _apply_erase_polygons(work_spread, manual_erase)
+
+    tone_mode = str(overrides.get("tone_mode") or config.tone_mode)
+    if "remove_fingers" in overrides and overrides["remove_fingers"] is not None:
+        remove_fingers = bool(overrides["remove_fingers"])
+    else:
+        remove_fingers = bool(config.remove_fingers)
+
+    h, w = work_spread.shape[:2]
+    pts_norm = np.clip(np.asarray(pts_in, dtype=np.float64).reshape(10, 2), 0.0, 1.0)
+    ten_list = [[round(float(x), 5), round(float(y), 5)] for x, y in pts_norm]
+    sharpness = _compute_sharpness(work_spread)
+
+    def _render_half(indices: list[int], half_binding_side: str, half_side: str) -> PageProcessResult:
+        half_norm = pts_norm[indices]
+        half_px = np.column_stack(
+            [half_norm[:, 0] * float(w - 1), half_norm[:, 1] * float(h - 1)]
+        )
+        tl, tm, tr, bl, bm, br = half_px
+
+        _, top_arc_len = _eval_asym_curve_arclen(tl, tm, tr, 64)
+        _, bot_arc_len = _eval_asym_curve_arclen(bl, bm, br, 64)
+        w_arc = 0.5 * (top_arc_len + bot_arc_len)
+        h_arc = 0.5 * (float(np.hypot(*(bl - tl))) + float(np.hypot(*(br - tr))))
+        out_h = max(64, int(round(h_arc)))
+        out_w = int(np.clip(round(out_h * (w_arc / max(1.0, h_arc))), int(out_h * 0.40), int(out_h * 0.98)))
+
+        top_xy, _ = _eval_asym_curve_arclen(tl, tm, tr, out_w)
+        bot_xy, _ = _eval_asym_curve_arclen(bl, bm, br, out_w)
+        v_col = np.linspace(0.0, 1.0, out_h, dtype=np.float64)[:, None]
+        map_x = ((1.0 - v_col) * top_xy[None, :, 0] + v_col * bot_xy[None, :, 0]).astype(np.float32)
+        map_y = ((1.0 - v_col) * top_xy[None, :, 1] + v_col * bot_xy[None, :, 1]).astype(np.float32)
+
+        half_bgr = cv2.remap(
+            work_spread,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+
+        finger_removed = False
+        finger_area_ratio = 0.0
+        finger_near_text = False
+        if remove_fingers:
+            f_res = remove_border_fingers(half_bgr, binding_side=half_binding_side)
+            half_bgr = f_res.image
+            finger_removed = f_res.finger_detected
+            finger_area_ratio = f_res.mask_area_ratio
+            finger_near_text = f_res.near_text
+
+        rendered, is_color, color_score = render_scansnap_page(
+            half_bgr,
+            mode=tone_mode,
+            white_clip=config.white_clip,
+            black_clip=config.black_clip,
+            ink_gamma=config.ink_gamma,
+        )
+        rendered = clean_scansnap_borders_fast(
+            rendered, writing_mode=config.writing_mode, binding_side=half_binding_side
+        )
+        ink_density, edge_residue_ratio = _measure_ink_and_edge_residue(rendered)
+        target_wh = config.fixed_canvas_px or resolve_target_canvas_px(
+            config.page_size_preset, config.target_dpi, (rendered.shape[1], rendered.shape[0])
+        )
+        rendered = fit_to_uniform_canvas(rendered, target_wh, margin_frac=0.030)
+
+        top_chord_y = 0.5 * (half_norm[0, 1] + half_norm[2, 1])
+        bot_chord_y = 0.5 * (half_norm[3, 1] + half_norm[5, 1])
+        curv = round(float(0.5 * (abs(half_norm[1, 1] - top_chord_y) + abs(half_norm[4, 1] - bot_chord_y))), 4)
+        half_six_list = [[round(float(x), 5), round(float(y), 5)] for x, y in half_norm]
+
+        return PageProcessResult(
+            image=rendered,
+            is_color=is_color,
+            color_score=color_score,
+            dewarp_mode="spread_10pt",
+            curvature_score=curv,
+            fallback_used=False,
+            finger_detected=bool(manual_erase) or finger_near_text,
+            sharpness_score=sharpness,
+            six_points_norm=half_six_list,
+            ink_density=ink_density,
+            edge_residue_ratio=edge_residue_ratio,
+            auto_rotation_deg=rot_deg,
+            finger_removed=finger_removed,
+            finger_area_ratio=finger_area_ratio,
+            finger_near_text=finger_near_text,
+            replay_recipe={
+                "mode": "spread_10pt",
+                "half_side": half_side,
+                "binding_side": half_binding_side,
+                "ten_points_norm": ten_list,
+                "six_points_norm": half_six_list,
+                "tone_mode": tone_mode,
+                "remove_fingers": remove_fingers,
+                "auto_rotation_deg": rot_deg,
+            },
+        )
+
+    left_res = _render_half([0, 1, 2, 5, 6, 7], half_binding_side="right", half_side="left")
+    right_res = _render_half([2, 3, 4, 7, 8, 9], half_binding_side="left", half_side="right")
+
+    if (binding_direction or "l2r").lower().strip() == "r2l":
+        return right_res, left_res
+    return left_res, right_res
+
+
+def process_spread_unified(
+    spread_bgr: np.ndarray,
+    config: PageProcessConfig,
+    *,
+    binding_direction: str = "l2r",
+    book_prior: Optional[dict[str, Any]] = None,
+) -> tuple[PageProcessResult, PageProcessResult, list[list[float]]]:
+    """Single-pass unified 2-page spread detection + zero-drift 3D C¹ line/rule dewarping.
+
+    Eliminates white-polygon split contamination and 3x redundant Vision OCR passes by:
+      1. Running `detect_spread_ten_points_v2` ONCE on the uncorrupted upright `spread_bgr`
+      2. Dewarping left and right halves directly from `spread_bgr` via polygon-masked
+         `dewarp_single_page_from_boundary` (preserving exact outer physical edges + solving
+         internal 3D spine curvature on each half)
+      3. Applying spine-protected finger removal, ScanSnap tone whitening, border cleanup,
+         and uniform physical canvas sizing across both halves.
+
+    Returns (first_res, second_res, ten_points_norm).
+    """
+    from .aglaia_plugins.physical_paper_detector import detect_spread_ten_points
+
+    b_spread = detect_spread_ten_points_v2(spread_bgr, book_prior=book_prior)
+    if (
+        b_spread.ten_points_norm is None
+        or len(b_spread.ten_points_norm) != 10
+        or b_spread.left_half_boundary is None
+        or b_spread.right_half_boundary is None
+        or b_spread.confidence < 0.38
+    ):
+        ten_fb, _ = detect_spread_ten_points(spread_bgr, book_prior=book_prior)
+        r1, r2 = process_spread_ten_points(spread_bgr, ten_fb, config, binding_direction=binding_direction)
+        return r1, r2, ten_fb
+
+    sharpness = _compute_sharpness(spread_bgr)
+    tone_mode = str(config.tone_mode or "auto")
+    remove_fingers = bool(config.remove_fingers)
+    shared_canvas: Optional[tuple[int, int]] = config.fixed_canvas_px
+
+    def _process_half(half_b, half_side: str) -> tuple[PageProcessResult, list[list[float]]]:
+        nonlocal shared_canvas
+        dewarped_bgr, six_out, curv_out = dewarp_single_page_from_boundary(
+            spread_bgr, half_b, writing_mode=config.writing_mode
+        )
+        b_side = half_b.binding_side
+        finger_removed = False
+        finger_area_ratio = 0.0
+        finger_near_text = False
+        if remove_fingers:
+            f_res = remove_border_fingers(dewarped_bgr, binding_side=b_side)
+            dewarped_bgr = f_res.image
+            finger_removed = f_res.finger_detected
+            finger_area_ratio = f_res.mask_area_ratio
+            finger_near_text = f_res.near_text
+
+        rendered, is_color, color_score = render_scansnap_page(
+            dewarped_bgr,
+            mode=tone_mode,
+            white_clip=config.white_clip,
+            black_clip=config.black_clip,
+            ink_gamma=config.ink_gamma,
+        )
+        rendered = clean_scansnap_borders_fast(
+            rendered, writing_mode=config.writing_mode, binding_side=b_side
+        )
+        ink_density, edge_residue_ratio = _measure_ink_and_edge_residue(rendered)
+
+        target_wh = shared_canvas or resolve_target_canvas_px(
+            config.page_size_preset, config.target_dpi, (rendered.shape[1], rendered.shape[0])
+        )
+        if shared_canvas is None:
+            shared_canvas = target_wh
+        rendered = fit_to_uniform_canvas(rendered, target_wh, margin_frac=0.030)
+
+        res = PageProcessResult(
+            image=rendered,
+            is_color=is_color,
+            color_score=color_score,
+            dewarp_mode="unified_spread_c1_3d",
+            curvature_score=curv_out,
+            fallback_used=False,
+            finger_detected=finger_near_text,
+            sharpness_score=sharpness,
+            six_points_norm=six_out,
+            ink_density=ink_density,
+            edge_residue_ratio=edge_residue_ratio,
+            auto_rotation_deg=0,
+            finger_removed=finger_removed,
+            finger_area_ratio=finger_area_ratio,
+            finger_near_text=finger_near_text,
+            replay_recipe={
+                "mode": "unified_spread_c1_3d",
+                "half_side": half_side,
+                "binding_side": b_side,
+                "six_points_norm": six_out,
+                "tone_mode": tone_mode,
+                "remove_fingers": remove_fingers,
+                "auto_rotation_deg": 0,
+            },
+        )
+        return res, six_out
+
+    left_res, l_six = _process_half(b_spread.left_half_boundary, "left")
+    right_res, r_six = _process_half(b_spread.right_half_boundary, "right")
+
+    # Fuse refined left/right 6-point curves into a coherent 10-point handle array for UI editor
+    tm_x = round(0.5 * (l_six[2][0] + r_six[0][0]), 5)
+    tm_y = round(max(l_six[2][1], r_six[0][1]), 5)
+    bm_x = round(0.5 * (l_six[5][0] + r_six[3][0]), 5)
+    bm_y = round(min(l_six[5][1], r_six[3][1]), 5)
+    ten_pts = [
+        [round(l_six[0][0], 5), round(l_six[0][1], 5)],
+        [round(l_six[1][0], 5), round(l_six[1][1], 5)],
+        [tm_x, tm_y],
+        [round(r_six[1][0], 5), round(r_six[1][1], 5)],
+        [round(r_six[2][0], 5), round(r_six[2][1], 5)],
+        [round(l_six[3][0], 5), round(l_six[3][1], 5)],
+        [round(l_six[4][0], 5), round(l_six[4][1], 5)],
+        [bm_x, bm_y],
+        [round(r_six[4][0], 5), round(r_six[4][1], 5)],
+        [round(r_six[5][0], 5), round(r_six[5][1], 5)],
+    ]
+    left_res.replay_recipe["ten_points_norm"] = ten_pts
+    right_res.replay_recipe["ten_points_norm"] = ten_pts
+
+    if (binding_direction or "l2r").lower().strip() == "r2l":
+        return right_res, left_res, ten_pts
+    return left_res, right_res, ten_pts

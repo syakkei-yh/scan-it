@@ -106,7 +106,10 @@ def _estimate_surface_and_preview(
     bg_small = cv2.GaussianBlur(bg_small, (ksize | 1, ksize | 1), 0)
 
     inner_p50 = float(np.percentile(l_small[sh // 6 : 5 * sh // 6, sw // 6 : 5 * sw // 6], 60))
-    bg_floor = max(90.0, inner_p50 * 0.65)
+    # Keep bg_floor low enough (e.g. ~50-60 on bright paper) so deep hand/phone/gutter shadows
+    # on paper (L~60-130) divide cleanly to white without washing out ink, while pitch-black
+    # desk borders (L<35) still stay dark instead of amplifying noise.
+    bg_floor = max(42.0, inner_p50 * 0.25)
     bg_small_u8 = np.clip(np.maximum(bg_small.astype(np.float32), bg_floor), 40.0, 255.0).astype(np.uint8)
 
     l_norm_small = cv2.divide(l_small, bg_small_u8, scale=255.0)

@@ -514,6 +514,7 @@ def _solve_direct_6pt_horizontal(
     small_bgr: np.ndarray,
     src_w: int,
     src_h: int,
+    binding_side: str = "auto",
 ) -> tuple[np.ndarray, Optional[tuple[float, ...]], bool]:
     """Direct source-space C¹ two-sided shoulder solver for horizontal book pages.
 
@@ -562,7 +563,9 @@ def _solve_direct_6pt_horizontal(
         sy = map_y[iy, ix].astype(np.float64)
         v_a = float(np.clip((np.median(sy) - y_top_mid) / page_h, 0.02, 0.98))
         raw_line_pts.append((sx, sy, v_a))
-        if (xs.max() - xs.min()) >= 0.45:
+        # Collect ALL valid text lines (including short left-column headwords in 2-column
+        # vocab/reference books) so the outer text envelope never slices off a narrow column.
+        if (xs.max() - xs.min()) >= 0.12:
             left_pts.append((v_a, float(sx[0])))
             right_pts.append((v_a, float(sx[-1])))
 
@@ -575,13 +578,23 @@ def _solve_direct_6pt_horizontal(
         def _fit_env(pts: list[tuple[float, float]], side: str) -> tuple[float, float]:
             vs = np.array([p[0] for p in pts], dtype=np.float64)
             xs_e = np.array([p[1] for p in pts], dtype=np.float64)
+            # Use extreme outer envelope points (outer 25% on each side) so multi-column
+            # pages align to the outermost column rather than the inner column.
+            if side == "L":
+                thr = float(np.percentile(xs_e, 30))
+                sel = xs_e <= thr + 0.03 * float(src_w)
+            else:
+                thr = float(np.percentile(xs_e, 70))
+                sel = xs_e >= thr - 0.03 * float(src_w)
+            if int(sel.sum()) >= 4:
+                vs, xs_e = vs[sel], xs_e[sel]
             c = np.polyfit(vs, xs_e, 1)
             tol = max(25.0, 0.025 * float(src_w))
             for _ in range(3):
                 inl = np.abs(xs_e - np.polyval(c, vs)) < tol
                 if int(inl.sum()) >= 4:
                     c = np.polyfit(vs[inl], xs_e[inl], 1)
-            shift = float(np.percentile(xs_e - np.polyval(c, vs), 5 if side == "L" else 95))
+            shift = float(np.percentile(xs_e - np.polyval(c, vs), 2 if side == "L" else 98))
             return float(c[0]), float(c[1] + shift)
 
         lm, lb = _fit_env(left_pts, "L")
@@ -589,10 +602,15 @@ def _solve_direct_6pt_horizontal(
         tTL, tBL, tTR, tBR = lb, lm + lb, rb, rm + rb
         tw = max(100.0, 0.5 * ((tTR - tTL) + (tBR - tBL)))
         pad = 0.11 * tw
-        cand_TL = max(xTL, tTL - pad)
-        cand_BL = max(xBL, tBL - pad)
-        cand_TR = min(xTR, tTR + pad)
-        cand_BR = min(xBR, tBR + pad)
+        # Never clamp inward by more than 18% of image width from UVDoc's physical paper edge
+        # (protects narrow left/right columns and sparse pages while still trimming outer page stack).
+        max_inward = 0.18 * float(src_w)
+        bs = (binding_side or "auto").lower().strip()
+        # Protect spine/gutter edge: never clamp binding_side inward to text_envelope
+        cand_TL = xTL if bs == "left" else min(xTL + max_inward, max(xTL, tTL - pad))
+        cand_BL = xBL if bs == "left" else min(xBL + max_inward, max(xBL, tBL - pad))
+        cand_TR = xTR if bs == "right" else max(xTR - max_inward, min(xTR, tTR + pad))
+        cand_BR = xBR if bs == "right" else max(xBR - max_inward, min(xBR, tBR + pad))
         if (cand_TR - cand_TL) >= tw * 1.05 and (cand_BR - cand_BL) >= tw * 1.05:
             xTL_t, xBL_t, xTR_t, xBR_t = cand_TL, cand_BL, cand_TR, cand_BR
             tightened = True
@@ -610,6 +628,16 @@ def _solve_direct_6pt_horizontal(
     for _, _, v_a in line_src:
         q_counts[min(3, int(v_a * 4.0))] += 1.0
     line_bw = [1.0 / max(1.0, float(np.sqrt(q_counts[min(3, int(v_a * 4.0))]))) for _, _, v_a in line_src]
+
+    # Sparse-half stabilization: on pages with an empty top or bottom half (chapter endings,
+    # title pages), add a gentle ridge ONLY to the unconstrained half's curvature parameters so
+    # they stay bounded near zero instead of extrapolating wildly. Never couple top and bottom
+    # with equal signs (in overhead book photos, top arches up while bottom arches down due to
+    # perspective foreshortening, so hTL and hBL naturally have opposite signs).
+    top_n = sum(1 for _, _, v_a in line_src if v_a < 0.45)
+    bot_n = sum(1 for _, _, v_a in line_src if v_a > 0.55)
+    sparse_top = top_n < 2
+    sparse_bot = bot_n < 2
 
     def _eval_s_pair(sT: float, sB: float) -> tuple[float, np.ndarray]:
         rows_A: list[np.ndarray] = []
@@ -629,7 +657,13 @@ def _solve_direct_6pt_horizontal(
         A = np.vstack(rows_A)
         y = np.concatenate(rows_y)
         bw_arr = np.concatenate(rows_bw)
-        R = np.diag(np.full(4, 1e-6 * float(len(y)), dtype=np.float64))
+        n_pts = float(len(y))
+        r_diag = np.full(4, 1e-6 * n_pts, dtype=np.float64)
+        if sparse_top and not sparse_bot:
+            r_diag[0] = r_diag[1] = 0.008 * n_pts
+        elif sparse_bot and not sparse_top:
+            r_diag[2] = r_diag[3] = 0.008 * n_pts
+        R = np.diag(r_diag)
         wt = bw_arr.copy()
         coef = np.zeros(4, dtype=np.float64)
         for _ in range(5):
@@ -643,17 +677,29 @@ def _solve_direct_6pt_horizontal(
         )
         return loss, coef
 
+    bs_peak = (binding_side or "auto").lower().strip()
+    if bs_peak == "right":
+        # Left physical page (spine on right): arch shoulder peaks toward the right/spine side
+        s_lo, s_hi = 0.42, 0.86
+    elif bs_peak == "left":
+        # Right physical page (spine on left): arch shoulder peaks toward the left/spine side
+        s_lo, s_hi = 0.14, 0.58
+    else:
+        s_lo, s_hi = 0.16, 0.84
+
     best_loss = 1e30
     best_coef = np.zeros(4, dtype=np.float64)
-    best_sT, best_sB = 0.5, 0.5
-    for s in np.linspace(0.16, 0.84, 18):
+    best_sT, best_sB = 0.5 * (s_lo + s_hi), 0.5 * (s_lo + s_hi)
+    for s in np.linspace(s_lo, s_hi, 18):
         loss, coef = _eval_s_pair(float(s), float(s))
         if loss < best_loss:
             best_loss, best_coef, best_sT, best_sB = loss, coef, float(s), float(s)
 
-    cands = np.clip(np.linspace(best_sT - 0.16, best_sT + 0.16, 9), 0.12, 0.88)
+    cands = np.clip(np.linspace(best_sT - 0.14, best_sT + 0.14, 9), max(0.12, s_lo - 0.04), min(0.88, s_hi + 0.04))
     for sT in cands:
         for sB in cands:
+            if abs(float(sT) - float(sB)) > 0.10:
+                continue
             loss, coef = _eval_s_pair(float(sT), float(sB))
             if loss < best_loss:
                 best_loss, best_coef, best_sT, best_sB = loss, coef, float(sT), float(sB)
@@ -772,14 +818,12 @@ def _extract_horizontal_text_lines(
     ink[:, :mx] = 0
     ink[:, -mx:] = 0
 
-    # Strip long horizontal/vertical ruled box borders (callout boxes)
-    horiz_rule_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, int(work_w * 0.25)), 1))
-    vert_rule_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(15, int(work_h * 0.12))))
-    rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, horiz_rule_k) | cv2.morphologyEx(
-        ink, cv2.MORPH_OPEN, vert_rule_k
-    )
-    rules = cv2.dilate(rules, np.ones((3, 3), np.uint8))
-    ink = cv2.bitwise_and(ink, cv2.bitwise_not(rules))
+    # Strip ONLY vertical box borders so callout boxes do not merge vertically across rows,
+    # while PRESERVING horizontal printed rule lines (which are exact full-width 3D curvature guides!)
+    vert_rule_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(15, int(work_h * 0.10))))
+    v_rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, vert_rule_k)
+    v_rules = cv2.dilate(v_rules, np.ones((3, 3), np.uint8))
+    ink = cv2.bitwise_and(ink, cv2.bitwise_not(v_rules))
 
     # Connect characters along horizontal text lines
     kx = max(11, int(round(work_w * 0.028)) | 1)
@@ -950,6 +994,7 @@ def detect_inner_page_x_bounds_fast(
     prev1_bgr: np.ndarray,
     *,
     writing_mode: str = "horizontal",
+    binding_side: str = "auto",
     max_trim_frac: float = 0.18,
 ) -> tuple[float, float]:
     """Fast (<10 ms) pre-ScanSnap inner-page horizontal boundary detector on UVDoc Pass-1 preview.
@@ -968,7 +1013,7 @@ def detect_inner_page_x_bounds_fast(
 
     y0_ink, y1_ink = int(ph * 0.04), int(ph * 0.96)
     col_ink = np.mean(ink[y0_ink:y1_ink, :], axis=0)
-    col_ink_s = cv2.GaussianBlur(col_ink.reshape(1, -1), (1, 5), 0).ravel()
+    col_ink_s = cv2.GaussianBlur(col_ink.reshape(1, -1), (5, 1), 0).ravel()
 
     # 1. Locate printed content horizontal span [tx0, tx1] by scanning outward
     #    Vertical Japanese pages have wide inter-column whitespace (5-9%), so use a wider gap
@@ -1047,30 +1092,34 @@ def detect_inner_page_x_bounds_fast(
         return bool(is_dark_drop or is_saturated or is_stack_stripe)
 
     # 3. Walk outward from content margin [tx0 - 3.2%, tx1 + 3.2%]; cut on 3-col sustained trigger
+    #    Protect spine/gutter edge: NEVER trim the binding_side edge!
+    bs = (binding_side or "auto").lower().strip()
     pad_out = max(8, int(round(pw * 0.032)))
     start_l = max(0, tx0 - pad_out)
     x_left = 0
-    streak = 0
-    for x in range(start_l, -1, -1):
-        if _is_non_page(x, start_l - x):
-            streak += 1
-            if streak >= 3:
-                x_left = min(pw - 1, x + 3)
-                break
-        else:
-            streak = 0
+    if bs != "left":
+        streak = 0
+        for x in range(start_l, -1, -1):
+            if _is_non_page(x, start_l - x):
+                streak += 1
+                if streak >= 3:
+                    x_left = min(pw - 1, x + 3)
+                    break
+            else:
+                streak = 0
 
     start_r = min(pw - 1, tx1 + pad_out)
     x_right = pw - 1
-    streak = 0
-    for x in range(start_r, pw):
-        if _is_non_page(x, x - start_r):
-            streak += 1
-            if streak >= 3:
-                x_right = max(0, x - 3)
-                break
-        else:
-            streak = 0
+    if bs != "right":
+        streak = 0
+        for x in range(start_r, pw):
+            if _is_non_page(x, x - start_r):
+                streak += 1
+                if streak >= 3:
+                    x_right = max(0, x - 3)
+                    break
+            else:
+                streak = 0
 
     # Safety clamp: never trim more than max_trim_frac (18%) per side
     max_l = int(round(pw * max_trim_frac))
@@ -1092,6 +1141,7 @@ def dewarp_uvdoc(
     src_bgr: np.ndarray,
     *,
     writing_mode: str = "horizontal",
+    binding_side: str = "auto",
     enable_line_straightening: bool = True,
     enable_inner_x_trim: bool = True,
     cache_dir: Path = DEFAULT_COREML_CACHE_DIR,
@@ -1115,6 +1165,16 @@ def dewarp_uvdoc(
     gh, gw = raw_hw2.shape[:2]
 
     six_px, _ = _fit_asym_6pt_from_uvdoc(raw_hw2, w, h)
+    bs = (binding_side or "auto").lower().strip()
+    # Keep spine edge stable on split halves so UVDoc never clips into gutter text
+    if bs == "left":
+        max_spine_in = float(w - 1) * 0.09
+        six_px[0, 0] = min(six_px[0, 0], max_spine_in)
+        six_px[3, 0] = min(six_px[3, 0], max_spine_in)
+    elif bs == "right":
+        min_spine_in = float(w - 1) * 0.91
+        six_px[2, 0] = max(six_px[2, 0], min_spine_in)
+        six_px[5, 0] = max(six_px[5, 0], min_spine_in)
     twosided_params: Optional[tuple[float, ...]] = None
     tightened_by_text = False
     trimmed_by_x_bounds = False
@@ -1135,7 +1195,7 @@ def dewarp_uvdoc(
     if enable_line_straightening:
         if writing_mode == "horizontal":
             six_px, twosided_params, tightened_by_text = _solve_direct_6pt_horizontal(
-                raw_hw2, six_px, small_bgr, w, h
+                raw_hw2, six_px, small_bgr, w, h, binding_side=bs
             )
             if twosided_params is not None:
                 grid_final, w_arc_3d = _build_ruled_grid_twosided(
@@ -1157,7 +1217,7 @@ def dewarp_uvdoc(
     if enable_inner_x_trim and not tightened_by_text:
         prev_for_trim = _warp_preview(grid_final)
         u_left, u_right = detect_inner_page_x_bounds_fast(
-            prev_for_trim, writing_mode=writing_mode
+            prev_for_trim, writing_mode=writing_mode, binding_side=bs
         )
         if u_left > -0.995 or u_right < 0.995:
             gx_cur = (grid_final[:, :, 0].astype(np.float64) + 1.0) * 0.5 * float(w - 1)
@@ -1236,6 +1296,7 @@ def clean_scansnap_borders_fast(
     img: np.ndarray,
     *,
     writing_mode: str = "horizontal",
+    binding_side: str = "auto",
     work_max_dim: int = 600,
 ) -> np.ndarray:
     """Fast (<10 ms on 12MP) post-UVDoc outer desk/sleeve & facing-page sliver cleanup.
@@ -1259,23 +1320,36 @@ def clean_scansnap_borders_fast(
 
     out = img.copy()
 
-    # 1. Remove solid dark/gray connected components (desk/sleeve/paper-stack/curled corners)
+    # 1. Remove solid dark connected components (desk/sleeve/paper-stack/curled corners)
     #    touching the outer 2% frame border. Morphological OPENING strips thin 1-2px text strokes
     #    and callout-box hairlines so shadows can NEVER bridge into printed text or center_labels.
-    solid_dark_s = (gray_s < 228).astype(np.uint8)
+    #    Guard against erasing genuine shadowed text regions by requiring dark median brightness,
+    #    bounded area, and absence of local high-contrast printed text strokes.
+    solid_dark_s = (gray_s < 205).astype(np.uint8)
     solid_opened = cv2.morphologyEx(
         solid_dark_s, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     )
-    _, labels, _, _ = cv2.connectedComponentsWithStats(solid_opened, connectivity=8)
+    # Also catch thin pitch-black desk triangles along top/bottom/outer borders (gray < 65)
+    # using a smaller (3, 3) opening so thin desk wedges at page corners are removed cleanly.
+    pitch_black_s = (gray_s < 65).astype(np.uint8)
+    pitch_opened = cv2.morphologyEx(
+        pitch_black_s, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
+    solid_opened = cv2.bitwise_or(solid_opened, pitch_opened)
+    _, labels, stats_solid, _ = cv2.connectedComponentsWithStats(solid_opened, connectivity=8)
 
+    local_bg_s = cv2.GaussianBlur(gray_s, (0, 0), sigmaX=7)
+    text_stroke_s = (local_bg_s.astype(np.int16) - gray_s.astype(np.int16)) > 24
+    img_area_s = float(sh * sw)
+
+    bs = (binding_side or "auto").lower().strip()
     border_margin_x = max(2, int(sw * 0.02))
     border_margin_y = max(2, int(sh * 0.02))
-    border_labels = set()
-    border_labels.update(np.unique(labels[:border_margin_y, :]).tolist())
-    border_labels.update(np.unique(labels[sh - border_margin_y :, :]).tolist())
-    border_labels.update(np.unique(labels[:, :border_margin_x]).tolist())
-    border_labels.update(np.unique(labels[:, sw - border_margin_x :]).tolist())
-    border_labels.discard(0)
+    top_labels = set(np.unique(labels[:border_margin_y, :]).tolist())
+    bot_labels = set(np.unique(labels[sh - border_margin_y :, :]).tolist())
+    left_labels = set(np.unique(labels[:, :border_margin_x]).tolist())
+    right_labels = set(np.unique(labels[:, sw - border_margin_x :]).tolist())
+    border_labels = (top_labels | bot_labels | left_labels | right_labels) - {0}
 
     erase_solid = np.zeros((sh, sw), dtype=np.uint8)
     has_solid = False
@@ -1284,9 +1358,23 @@ def clean_scansnap_borders_fast(
     center_labels = set(np.unique(labels[cy0:cy1, cx0:cx1]).tolist())
     center_labels.discard(0)
     for lbl in border_labels:
-        if lbl not in center_labels:
-            erase_solid[labels == lbl] = 255
-            has_solid = True
+        if lbl in center_labels:
+            continue
+        # Protect spine/gutter edge: skip border components touching ONLY the binding edge
+        if bs == "left" and (lbl in left_labels) and not (lbl in top_labels or lbl in bot_labels or lbl in right_labels):
+            continue
+        if bs == "right" and (lbl in right_labels) and not (lbl in top_labels or lbl in bot_labels or lbl in left_labels):
+            continue
+        area_s = float(stats_solid[lbl, cv2.CC_STAT_AREA])
+        if area_s > img_area_s * 0.15:
+            continue
+        comp_bool = labels == lbl
+        if float(np.median(gray_s[comp_bool])) > 175.0:
+            continue
+        if area_s >= 60.0 and float(np.mean(text_stroke_s[comp_bool])) >= 0.015:
+            continue
+        erase_solid[comp_bool] = 255
+        has_solid = True
 
     # 1b. Sweep only tiny isolated outer-margin specks strictly within outer 2.0% L/R, 2.0% T/B,
     #     or 3.5%x3.5% corners with a strict size cap so headers, page numbers, and dashed box
@@ -1299,10 +1387,12 @@ def clean_scansnap_borders_fast(
         x, y, bw, bh, _ = stats_raw[lbl]
         if bw > sw * 0.035 or bh > sh * 0.08:
             continue
-        in_outer_lr = (x + bw) <= sw * 0.020 or x >= sw * 0.980
+        in_outer_l = (x + bw) <= sw * 0.020 and bs != "left"
+        in_outer_r = x >= sw * 0.980 and bs != "right"
+        in_outer_lr = in_outer_l or in_outer_r
         in_outer_tb = (y + bh) <= sh * 0.020 or y >= sh * 0.980
         in_corner = (
-            ((x + bw) <= sw * 0.035 or x >= sw * 0.965)
+            (((x + bw) <= sw * 0.035 and bs != "left") or (x >= sw * 0.965 and bs != "right"))
             and ((y + bh) <= sh * 0.035 or y >= sh * 0.965)
         )
         if in_outer_lr or in_outer_tb or in_corner:
@@ -1327,30 +1417,32 @@ def clean_scansnap_borders_fast(
     if writing_mode == "horizontal":
         ink_s = (gray_s < 200).astype(np.float32)
         col_ink = np.mean(ink_s[int(sh * 0.08) : int(sh * 0.92), :], axis=0)
-        col_smooth = cv2.GaussianBlur(col_ink.reshape(1, -1), (1, 7), 0).ravel()
+        col_smooth = cv2.GaussianBlur(col_ink.reshape(1, -1), (7, 1), 0).ravel()
         min_gap_s = max(4, int(sw * 0.018))
 
         left_cut_s = 0
-        run = 0
-        for x in range(int(sw * 0.18), int(sw * 0.02), -1):
-            if col_smooth[x] < 0.0025:
-                run += 1
-                if run >= min_gap_s and float(np.max(col_smooth[:x])) > 0.015:
-                    left_cut_s = x + run // 2
-                    break
-            else:
-                run = 0
+        if bs != "left":
+            run = 0
+            for x in range(int(sw * 0.18), int(sw * 0.02), -1):
+                if col_smooth[x] < 0.0025:
+                    run += 1
+                    if run >= min_gap_s and float(np.max(col_smooth[:x])) > 0.015:
+                        left_cut_s = x + run // 2
+                        break
+                else:
+                    run = 0
 
         right_cut_s = sw
-        run = 0
-        for x in range(int(sw * 0.82), int(sw * 0.98)):
-            if col_smooth[x] < 0.0025:
-                run += 1
-                if run >= min_gap_s and float(np.max(col_smooth[x:])) > 0.015:
-                    right_cut_s = x - run // 2
-                    break
-            else:
-                run = 0
+        if bs != "right":
+            run = 0
+            for x in range(int(sw * 0.82), int(sw * 0.98)):
+                if col_smooth[x] < 0.0025:
+                    run += 1
+                    if run >= min_gap_s and float(np.max(col_smooth[x:])) > 0.015:
+                        right_cut_s = x - run // 2
+                        break
+                else:
+                    run = 0
 
         if left_cut_s > 0:
             gray_s[:, :left_cut_s] = 255

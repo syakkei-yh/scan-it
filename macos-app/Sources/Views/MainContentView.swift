@@ -11,26 +11,48 @@ struct MainContentView: View {
     @State private var isDropTargeted = false
     @State private var hasRevealedGrid = true
     @State private var rotateSpinAngle: Double = 0
+    @State private var showRerunConfirm = false
+    @State private var showSlimConfirm = false
+    @State private var projectPendingEdit: ProjectSummary? = nil
+    @State private var projectPendingDelete: ProjectSummary? = nil
+    @State private var pagePendingDelete: PageItem? = nil
     @FocusState private var gridFocused: Bool
 
     private let gridColumns = [GridItem(.adaptive(minimum: 184, maximum: 238), spacing: 0)]
 
     var body: some View {
         let p = SwissPalette.forScheme(scheme)
+        let inspectorBinding = Binding<Bool>(
+            get: { appState.isInspectorPresented && !appState.pages.isEmpty },
+            set: { newVal in
+                if !appState.pages.isEmpty {
+                    appState.isInspectorPresented = newVal
+                }
+            }
+        )
 
         NavigationSplitView {
             sidebar(p: p)
         } detail: {
             detailArea(p: p)
-                .inspector(isPresented: $appState.isInspectorPresented) {
+                .inspector(isPresented: inspectorBinding) {
                     inspectorPanel(p: p)
-                        .inspectorColumnWidth(min: 248, ideal: 272, max: 320)
+                        .inspectorColumnWidth(min: 256, ideal: 280, max: 328)
                 }
         }
+        .navigationTitle("Scan It!")
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                ScanItToolbarLogo()
+            }
+
+            ToolbarItem(placement: .principal) {
+                Spacer()
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    openPhotoPicker()
+                    appState.openPhotoPicker()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "photo.badge.plus")
@@ -38,34 +60,56 @@ struct MainContentView: View {
                     }
                 }
                 .keyboardShortcut("i", modifiers: [.command])
-                .help("写真またはフォルダを取り込む (⌘I)")
+                .help("写真またはフォルダから新しい書籍を作成 (⌘I)")
 
                 if appState.selectedProjectId != nil {
-                    Button {
-                        Task { await appState.rerunSelectedProject() }
-                    } label: {
-                        Label("再処理", systemImage: "arrow.clockwise")
-                    }
-                    .help("選択中の書籍を最新エンジンで再処理")
-                    .disabled(appState.isBusy || appState.pages.isEmpty)
+                    Menu {
+                        Button {
+                            showRerunConfirm = true
+                        } label: {
+                            Label("全ページを再処理…", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(appState.isBusy || appState.pages.isEmpty)
 
-                    Button {
-                        Task { await appState.slimCurrentProject() }
-                    } label: {
-                        Label("キャッシュ整理", systemImage: "internaldrive")
-                    }
-                    .help("完了後の中間巨大キャッシュを破棄してSSD容量を解放")
-                    .disabled(appState.isBusy)
+                        Button {
+                            showSlimConfirm = true
+                        } label: {
+                            Label("一時ファイルを整理して容量を解放…", systemImage: "internaldrive")
+                        }
+                        .disabled(appState.isBusy)
 
-                    Button {
-                        withAnimation(SwissMotion.resolve(SwissMotion.instrument, reduceMotion: reduceMotion)) {
-                            appState.isInspectorPresented.toggle()
+                        Divider()
+
+                        if let proj = appState.currentProject {
+                            Button {
+                                projectPendingEdit = proj
+                            } label: {
+                                Label("書籍名・綴じ方向を変更…", systemImage: "pencil")
+                            }
+                            .disabled(appState.isBusy)
+
+                            Button {
+                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: proj.project_dir)
+                            } label: {
+                                Label("保存フォルダをFinderで開く", systemImage: "folder")
+                            }
                         }
                     } label: {
-                        Label("検品パネル", systemImage: "sidebar.right")
+                        Label("その他", systemImage: "ellipsis.circle")
                     }
-                    .keyboardShortcut("i", modifiers: [.command, .option])
-                    .help("ページ検品インスペクタを開閉 (⌥⌘I)")
+                    .help("再処理・容量整理・書籍設定")
+
+                    if !appState.pages.isEmpty {
+                        Button {
+                            withAnimation(SwissMotion.resolve(SwissMotion.instrument, reduceMotion: reduceMotion)) {
+                                appState.isInspectorPresented.toggle()
+                            }
+                        } label: {
+                            Label("検品パネル", systemImage: "sidebar.right")
+                        }
+                        .keyboardShortcut("i", modifiers: [.command, .option])
+                        .help("ページ検品パネルを開閉 (⌥⌘I)")
+                    }
 
                     Button {
                         appState.showExportSheet = true
@@ -102,9 +146,82 @@ struct MainContentView: View {
             CurveEditorCanvas(page: page)
                 .environmentObject(appState)
         }
+        .sheet(isPresented: $appState.showCalibrationSheet) {
+            CurveEditorCanvas(mode: .calibration)
+                .environmentObject(appState)
+        }
         .sheet(isPresented: $appState.showExportSheet) {
             ExportSheetView()
                 .environmentObject(appState)
+        }
+        .sheet(item: $projectPendingEdit) { proj in
+            BookMetaEditSheet(project: proj) { newTitle, newWriting, newBinding in
+                Task {
+                    await appState.updateProjectMeta(
+                        projectId: proj.project_id,
+                        title: newTitle,
+                        writingMode: newWriting,
+                        bindingDirection: newBinding
+                    )
+                }
+            }
+        }
+        .sheet(isPresented: $appState.showHelpGuide) {
+            HelpGuideSheet()
+        }
+        .alert("全ページを再処理しますか？", isPresented: $showRerunConfirm) {
+            Button("再処理を実行") {
+                Task { await appState.rerunSelectedProject() }
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("「\(appState.currentTitle)」の全 \(appState.pages.count) ページに対して、ゆがみ補正と背景の白抜きをやり直します。ページ数が多い場合は数分かかることがあります。")
+        }
+        .alert("一時ファイルを整理しますか？", isPresented: $showSlimConfirm) {
+            Button("整理を実行") {
+                Task { await appState.slimCurrentProject() }
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("処理中に作成された中間画像キャッシュを削除してMacの空き容量を増やします。元の写真ファイルや書き出し済みPDFは削除されません。")
+        }
+        .alert(
+            "書籍を削除しますか？",
+            isPresented: Binding(
+                get: { projectPendingDelete != nil },
+                set: { if !$0 { projectPendingDelete = nil } }
+            )
+        ) {
+            Button("削除", role: .destructive) {
+                if let proj = projectPendingDelete {
+                    projectPendingDelete = nil
+                    Task { await appState.deleteProject(projectId: proj.project_id) }
+                }
+            }
+            Button("キャンセル", role: .cancel) { projectPendingDelete = nil }
+        } message: {
+            if let proj = projectPendingDelete {
+                Text("「\(proj.title)」をScan It!の書庫から削除します。元の写真ファイルは削除されません。")
+            }
+        }
+        .alert(
+            "このページを削除しますか？",
+            isPresented: Binding(
+                get: { pagePendingDelete != nil },
+                set: { if !$0 { pagePendingDelete = nil } }
+            )
+        ) {
+            Button("ページを削除", role: .destructive) {
+                if let pg = pagePendingDelete {
+                    pagePendingDelete = nil
+                    Task { await appState.deletePage(pageId: pg.id) }
+                }
+            }
+            Button("キャンセル", role: .cancel) { pagePendingDelete = nil }
+        } message: {
+            if let pg = pagePendingDelete {
+                Text("ページ \(String(format: "%03d", pg.page_index + 1)) をこの書籍から削除します。元の写真ファイルは削除されません。")
+            }
         }
         .alert("エラー", isPresented: Binding(
             get: { appState.errorMessage != nil },
@@ -137,16 +254,29 @@ struct MainContentView: View {
 
     private func sidebar(p: SwissPalette) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 SwissSectionLabel(code: "INDEX", title: "書庫")
-                Spacer()
                 Text(String(format: "%02d", appState.projects.count))
                     .font(SwissType.monoDigits(9.5, weight: .semibold))
                     .foregroundStyle(p.inkTertiary)
                     .contentTransition(.numericText())
+                Spacer()
+                Button {
+                    appState.openPhotoPicker()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("新規")
+                            .font(SwissType.ui(10.5, weight: .semibold))
+                    }
+                }
+                .buttonStyle(SwissButtonStyle(variant: .secondary, compact: true))
+                .disabled(appState.isBusy)
+                .help("写真またはフォルダから新しい書籍を作成 (⌘I)")
             }
             .padding(.horizontal, 14)
-            .padding(.top, 14)
+            .padding(.top, 12)
             .padding(.bottom, 8)
 
             Rectangle().fill(p.ruleLine).frame(height: 1)
@@ -170,18 +300,28 @@ struct MainContentView: View {
                                 project: proj,
                                 isSelected: isSelected,
                                 namespace: sidebarNS,
-                                p: p
-                            ) {
-                                withAnimation(SwissMotion.resolve(SwissMotion.detent, reduceMotion: reduceMotion)) {
-                                    hasRevealedGrid = false
-                                }
-                                Task {
-                                    await appState.selectProject(proj.project_id)
-                                    withAnimation(SwissMotion.resolve(SwissMotion.instrument, reduceMotion: reduceMotion)) {
-                                        hasRevealedGrid = true
+                                p: p,
+                                onSelect: {
+                                    withAnimation(SwissMotion.resolve(SwissMotion.detent, reduceMotion: reduceMotion)) {
+                                        hasRevealedGrid = false
                                     }
+                                    Task {
+                                        await appState.selectProject(proj.project_id)
+                                        withAnimation(SwissMotion.resolve(SwissMotion.instrument, reduceMotion: reduceMotion)) {
+                                            hasRevealedGrid = true
+                                        }
+                                    }
+                                },
+                                onEditMeta: {
+                                    projectPendingEdit = proj
+                                },
+                                onRevealInFinder: {
+                                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: proj.project_dir)
+                                },
+                                onDelete: {
+                                    projectPendingDelete = proj
                                 }
-                            }
+                            )
                             Rectangle().fill(p.ruleSubtle).frame(height: 1)
                         }
                     }
@@ -190,41 +330,58 @@ struct MainContentView: View {
 
             Rectangle().fill(p.ruleLine).frame(height: 1)
 
-            // Fixed Braun-style hardware specification footer
+            // Concise user-facing book summary footer (memory gauge only if approaching limit)
             VStack(alignment: .leading, spacing: 8) {
-                SwissSectionLabel(code: "SPEC", title: "仕様")
-
-                HStack {
-                    Text("ENGINE")
-                        .font(SwissType.monoLabel(9.5))
-                        .foregroundStyle(p.inkTertiary)
-                    Spacer()
-                    HStack(spacing: 5) {
-                        SwissStatusLED(state: appState.isBusy ? .busy : .ready, size: 5)
-                        Text("HYBRID v2")
-                            .font(SwissType.monoLabel(9.5, weight: .semibold))
-                            .foregroundStyle(p.inkPrimary)
-                    }
-                }
-
                 if appState.selectedProjectId != nil {
+                    SwissSectionLabel(code: "BOOK", title: "選択中の書籍")
+
                     HStack {
-                        Text("LAYOUT")
-                            .font(SwissType.monoLabel(9.5))
+                        Text("組方向")
+                            .font(SwissType.ui(10.5))
                             .foregroundStyle(p.inkTertiary)
                         Spacer()
-                        Text("\(appState.currentWritingMode == "vertical" ? "VERT" : "HORIZ") · \(appState.currentBindingDirection.uppercased())")
-                            .font(SwissType.monoLabel(9.5, weight: .medium))
+                        Text(appState.currentWritingMode == "vertical" ? "縦書き・右綴じ" : "横書き・左綴じ")
+                            .font(SwissType.ui(10.5, weight: .medium))
+                            .foregroundStyle(p.inkPrimary)
+                    }
+
+                    HStack {
+                        Text("状態")
+                            .font(SwissType.ui(10.5))
+                            .foregroundStyle(p.inkTertiary)
+                        Spacer()
+                        HStack(spacing: 5) {
+                            SwissStatusLED(
+                                state: appState.isBusy ? .busy : (appState.needsReviewCount > 0 ? .warning : .ready),
+                                size: 5
+                            )
+                            Text(
+                                appState.isBusy
+                                    ? "処理中"
+                                    : (appState.pages.isEmpty
+                                        ? "写真待ち"
+                                        : (appState.needsReviewCount > 0 ? "要確認 \(appState.needsReviewCount) 件" : "書き出し可能"))
+                            )
+                            .font(SwissType.ui(10.5, weight: .semibold))
+                            .foregroundStyle(appState.needsReviewCount > 0 ? p.signalOrange : p.inkPrimary)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        SwissStatusLED(state: appState.isBusy ? .busy : .ready, size: 5)
+                        Text(appState.isBusy ? "処理中…" : "準備完了")
+                            .font(SwissType.ui(10.5, weight: .medium))
                             .foregroundStyle(p.inkSecondary)
+                        Spacer()
                     }
                 }
 
-                if appState.memoryFootprintMB > 0 {
+                if appState.memoryFootprintMB > 2400 {
                     SwissMicroMeter(
-                        label: "MEM / LIMIT 3G",
+                        label: "メモリ使用量（高負荷）",
                         valueText: String(format: "%.0f MB", appState.memoryFootprintMB),
                         fraction: appState.memoryFootprintMB / 3072.0,
-                        accent: appState.memoryFootprintMB > 2400 ? p.signalOrange : p.inkPrimary
+                        accent: p.signalOrange
                     )
                 }
             }
@@ -347,6 +504,12 @@ struct MainContentView: View {
                                             rotationDeg: nextRot
                                         )
                                     }
+                                },
+                                onMarkReviewed: {
+                                    Task { await appState.markPageReviewed(pageId: page.id) }
+                                },
+                                onDelete: {
+                                    pagePendingDelete = page
                                 }
                             )
                             .equatable()
@@ -442,19 +605,28 @@ struct MainContentView: View {
                     .scaleEffect(isDropTargeted && !reduceMotion ? 1.08 : 1.0)
                     .animation(SwissMotion.resolve(SwissMotion.tactile, reduceMotion: reduceMotion), value: isDropTargeted)
 
-                Text(isDropTargeted ? "ドロップして書籍プロファイルを推定" : "写真またはフォルダをここへドロップ")
-                    .font(SwissType.ui(14, weight: .medium))
+                Text(isDropTargeted ? "ドロップして写真を取り込む" : "本の写真またはフォルダをここへドロップ")
+                    .font(SwissType.ui(15, weight: .semibold))
                     .foregroundStyle(p.inkPrimary)
 
-                Text("HEIC · JPEG · PNG  /  湾曲補正 → 純白化 → ハイブリッドOCR (Vision + NDLOCR v2)")
-                    .font(SwissType.monoLabel(10))
+                Text("HEIC · JPEG · PNG 対応 — ゆがみ補正・背景の白抜き・文字認識を自動で行います")
+                    .font(SwissType.ui(11.5))
                     .foregroundStyle(p.inkSecondary)
 
+                HStack(spacing: 14) {
+                    Label("1ページ撮り・見開き撮り対応", systemImage: "book.pages")
+                    Label("ファイル名・撮影順に自動整列", systemImage: "arrow.up.arrow.down")
+                    Label("元写真は複製せず参照", systemImage: "link")
+                }
+                .font(SwissType.ui(10.5))
+                .foregroundStyle(p.inkTertiary)
+                .padding(.top, 2)
+
                 Button {
-                    openPhotoPicker()
+                    appState.openPhotoPicker()
                 } label: {
                     HStack(spacing: 7) {
-                        Text("Finderから選択...")
+                        Text("Finderから写真を選ぶ...")
                         SwissKeycap(text: "⌘I", onDarkSurface: true)
                     }
                 }
@@ -520,8 +692,8 @@ struct MainContentView: View {
                                     .font(SwissType.ui(11.5, weight: .semibold))
                                     .foregroundStyle(page.needs_review ? p.signalOrange : p.statusGreen)
                                 Spacer()
-                                Text(page.is_color ? "COLOR" : "GRAY 8BIT")
-                                    .font(SwissType.monoLabel(9.5, weight: .semibold))
+                                Text(page.is_color ? "カラー" : "グレー")
+                                    .font(SwissType.ui(10, weight: .semibold))
                                     .foregroundStyle(p.inkSecondary)
                             }
                             if !page.review_reasons.isEmpty {
@@ -531,34 +703,70 @@ struct MainContentView: View {
                                         .foregroundStyle(p.signalOrange)
                                 }
                             }
+                            if page.needs_review {
+                                Button {
+                                    Task { await appState.markPageReviewed(pageId: page.id) }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "checkmark.circle")
+                                        Text("問題なし（確認済みにする）")
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(SwissButtonStyle(variant: .secondary, compact: true))
+                                .disabled(appState.isBusy)
+                                .padding(.top, 4)
+                            }
                         }
 
                         Rectangle().fill(p.ruleSubtle).frame(height: 1)
 
-                        // Quantitative telemetry gauges
+                        // Human-readable quality gauges
                         VStack(spacing: 12) {
                             let curv = page.curvature_score ?? 0.0
+                            let curvStatus = curv > 0.04 ? "やや強い" : "良好"
                             SwissMicroMeter(
-                                label: "CURVATURE / 湾曲",
-                                valueText: String(format: "%.3f", curv),
+                                label: "ページの湾曲",
+                                valueText: "\(curvStatus) (\(String(format: "%.3f", curv)))",
                                 fraction: curv / 0.08,
-                                accent: curv > 0.04 ? p.signalOrange : p.inkPrimary
+                                accent: curv > 0.04 ? p.signalOrange : p.statusGreen
                             )
                             let sharp = page.sharpness_score ?? 0.0
+                            let sharpLow = sharp < 350
+                            let sharpStatus = sharpLow ? "ピンボケ傾向" : "良好"
                             SwissMicroMeter(
-                                label: "SHARPNESS / 鮮明度",
-                                valueText: String(format: "%.0f", sharp),
-                                fraction: min(1.0, sharp / 600.0)
+                                label: "文字の鮮明さ",
+                                valueText: sharpStatus,
+                                fraction: min(1.0, sharp / 600.0),
+                                accent: sharpLow ? p.signalOrange : p.statusGreen
                             )
+                            .help(String(format: "鮮明度スコア: %.0f", sharp))
                         }
 
                         Rectangle().fill(p.ruleSubtle).frame(height: 1)
 
-                        // Quick metadata rows
+                        // Quick metadata rows (human-readable Japanese labels)
+                        let effRF = page.overrides?.remove_fingers ?? appState.currentRemoveFingers
+                        let fingerLabel: String = {
+                            if page.isFingerRemoved { return "自動除去済み" }
+                            if page.overrides?.remove_fingers == false || (!appState.currentRemoveFingers && page.overrides?.remove_fingers == nil) { return "オフ" }
+                            return "検出なし"
+                        }()
+                        let fingerAccent: Color? = {
+                            if page.isFingerRemoved { return p.statusGreen }
+                            if !effRF { return p.inkSecondary }
+                            return nil
+                        }()
+                        let dewarpLabel: String = {
+                            if page.dewarp_mode == "manual_6pt" || page.dewarp_mode == "manual_10pt" { return "手動補正" }
+                            if page.dewarp_mode == "spread_10pt" { return "見開き10点補正" }
+                            return "自動補正"
+                        }()
                         VStack(spacing: 7) {
-                            specRow("ROTATION", "\(page.effectiveRotationDeg)°", p: p)
-                            specRow("DEWARP", page.dewarp_mode ?? "auto", p: p)
-                            specRow("OCR", page.has_ocr ? "CACHED" : "PENDING", p: p, accent: page.has_ocr ? p.statusGreen : nil)
+                            specRow("回転", "\(page.effectiveRotationDeg)°", p: p)
+                            specRow("ゆがみ補正", dewarpLabel, p: p)
+                            specRow("指消し", fingerLabel, p: p, accent: fingerAccent)
+                            specRow("文字認識", page.has_ocr ? "認識済み" : "書き出し時に実行", p: p, accent: page.has_ocr ? p.statusGreen : p.inkSecondary)
                         }
 
                         Rectangle().fill(p.ruleSubtle).frame(height: 1)
@@ -570,7 +778,7 @@ struct MainContentView: View {
                             } label: {
                                 HStack {
                                     Image(systemName: "viewfinder")
-                                    Text("6点曲面スタジオを開く")
+                                    Text("ゆがみ・色味を手動補正")
                                     Spacer()
                                     SwissKeycap(text: "↩", onDarkSurface: true)
                                 }
@@ -617,8 +825,8 @@ struct MainContentView: View {
 
                             // Quick color/gray tone override
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("TONE OVERRIDE / 色味切替")
-                                    .font(SwissType.monoLabel(9, weight: .semibold))
+                                Text("色味切替")
+                                    .font(SwissType.ui(10, weight: .semibold))
                                     .foregroundStyle(p.inkTertiary)
                                 HStack(spacing: 4) {
                                     ForEach([("auto", "自動"), ("color", "カラー"), ("gray", "グレー"), ("bw", "白黒")], id: \.0) { code, label in
@@ -637,6 +845,47 @@ struct MainContentView: View {
                                 }
                             }
                             .padding(.top, 4)
+
+                            // Per-page automatic finger removal toggle
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("自動指消し")
+                                    .font(SwissType.ui(10, weight: .semibold))
+                                    .foregroundStyle(p.inkTertiary)
+                                HStack(spacing: 4) {
+                                    ForEach([(true, "ON"), (false, "OFF")], id: \.0) { val, label in
+                                        let active = (effRF == val)
+                                        Button(label) {
+                                            Task {
+                                                await appState.replayPage(
+                                                    pageId: page.id,
+                                                    sixPointsNorm: nil,
+                                                    toneMode: nil,
+                                                    removeFingers: val
+                                                )
+                                            }
+                                        }
+                                        .buttonStyle(SwissButtonStyle(variant: active ? .primary : .secondary, compact: true))
+                                        .disabled(appState.isBusy)
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
+
+                            Rectangle().fill(p.ruleSubtle).frame(height: 1)
+                                .padding(.vertical, 4)
+
+                            Button {
+                                pagePendingDelete = page
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "trash")
+                                    Text("このページを削除…")
+                                }
+                                .foregroundStyle(p.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(SwissButtonStyle(variant: .ghost, compact: true))
+                            .disabled(appState.isBusy)
                         }
                     }
                     .padding(14)
@@ -658,11 +907,11 @@ struct MainContentView: View {
     private func specRow(_ key: String, _ value: String, p: SwissPalette, accent: Color? = nil) -> some View {
         HStack {
             Text(key)
-                .font(SwissType.monoLabel(9.5))
+                .font(SwissType.ui(10.5))
                 .foregroundStyle(p.inkTertiary)
             Spacer()
             Text(value)
-                .font(SwissType.monoDigits(10, weight: .medium))
+                .font(SwissType.ui(10.5, weight: .medium))
                 .foregroundStyle(accent ?? p.inkPrimary)
                 .lineLimit(1)
         }
@@ -691,17 +940,6 @@ struct MainContentView: View {
         panel.allowedContentTypes = [.image]
         if panel.runModal() == .OK, let url = panel.url {
             Task { await appState.replacePage(pageId: pageId, newSourceURL: url) }
-        }
-    }
-
-    private func openPhotoPicker() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [.image, .folder]
-        if panel.runModal() == .OK, !panel.urls.isEmpty {
-            Task { await appState.probeDroppedURLs(panel.urls) }
         }
     }
 
@@ -739,59 +977,116 @@ private struct SwissSidebarProjectRow: View {
     let namespace: Namespace.ID
     let p: SwissPalette
     let onSelect: () -> Void
+    let onEditMeta: () -> Void
+    let onRevealInFinder: () -> Void
+    let onDelete: () -> Void
 
     @State private var isHovered = false
 
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 10) {
-                // Sliding Braun signal-orange index bar
-                ZStack {
-                    Color.clear.frame(width: 3, height: 26)
-                    if isSelected {
-                        Rectangle()
-                            .fill(p.signalOrange)
-                            .frame(width: 3, height: 26)
-                            .matchedGeometryEffect(id: "active-book-bar", in: namespace)
-                    }
-                }
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d"
+        return f
+    }()
 
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text(project.title)
-                        .font(SwissType.ui(12.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(p.inkPrimary)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(project.writing_mode == "vertical" ? "縦書き・右綴じ" : "横書き・左綴じ")
-                            .font(SwissType.ui(10))
-                            .foregroundStyle(p.inkSecondary)
-                        if project.needs_review_count > 0 {
-                            HStack(spacing: 3) {
-                                Rectangle()
-                                    .fill(p.signalOrange)
-                                    .frame(width: 4.5, height: 4.5)
-                                Text("\(project.needs_review_count)")
-                                    .font(SwissType.monoDigits(9.5, weight: .semibold))
-                                    .foregroundStyle(p.signalOrange)
+    private var createdDateText: String {
+        guard project.created_at > 0 else { return "" }
+        return Self.dateFormatter.string(from: Date(timeIntervalSince1970: project.created_at))
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: onSelect) {
+                HStack(spacing: 10) {
+                    // Sliding Braun signal-orange index bar
+                    ZStack {
+                        Color.clear.frame(width: 3, height: 26)
+                        if isSelected {
+                            Rectangle()
+                                .fill(p.signalOrange)
+                                .frame(width: 3, height: 26)
+                                .matchedGeometryEffect(id: "active-book-bar", in: namespace)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(project.title)
+                            .font(SwissType.ui(12.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(p.inkPrimary)
+                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Text(project.writing_mode == "vertical" ? "縦書き" : "横書き")
+                                .font(SwissType.ui(10))
+                                .foregroundStyle(p.inkSecondary)
+                            if !createdDateText.isEmpty {
+                                Text("· \(createdDateText)")
+                                    .font(SwissType.monoDigits(9.5))
+                                    .foregroundStyle(p.inkTertiary)
+                            }
+                            if project.needs_review_count > 0 {
+                                HStack(spacing: 3) {
+                                    Rectangle()
+                                        .fill(p.signalOrange)
+                                        .frame(width: 4.5, height: 4.5)
+                                    Text("\(project.needs_review_count)")
+                                        .font(SwissType.monoDigits(9.5, weight: .semibold))
+                                        .foregroundStyle(p.signalOrange)
+                                }
                             }
                         }
                     }
+
+                    Spacer(minLength: 4)
+
+                    Text(String(format: "%03d", project.page_count))
+                        .font(SwissType.monoDigits(10.5, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? p.inkPrimary : p.inkTertiary)
                 }
-
-                Spacer()
-
-                Text(String(format: "%03d", project.page_count))
-                    .font(SwissType.monoDigits(10.5, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? p.inkPrimary : p.inkTertiary)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
-            .padding(.trailing, 12)
-            .padding(.vertical, 9)
-            .background(
-                isSelected ? p.cardBg : (isHovered ? p.cardBg.opacity(0.45) : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    onEditMeta()
+                } label: {
+                    Label("名前・綴じ方向を変更…", systemImage: "pencil")
+                }
+                Button {
+                    onRevealInFinder()
+                } label: {
+                    Label("Finderでフォルダを開く", systemImage: "folder")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("書庫から削除…", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(p.inkSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 24)
+            .opacity(isHovered || isSelected ? 1 : 0.001)
+            .padding(.trailing, 6)
+            .help("書籍の操作（名前変更・削除など）")
         }
-        .buttonStyle(.plain)
+        .background(
+            isSelected ? p.cardBg : (isHovered ? p.cardBg.opacity(0.45) : Color.clear)
+        )
+        .contextMenu {
+            Button("名前・綴じ方向を変更…", action: onEditMeta)
+            Button("Finderでフォルダを開く", action: onRevealInFinder)
+            Divider()
+            Button("書庫から削除…", role: .destructive, action: onDelete)
+        }
         .onHover { hovering in
             withAnimation(SwissMotion.resolve(.easeOut(duration: 0.12), reduceMotion: reduceMotion)) {
                 isHovered = hovering
@@ -823,16 +1118,28 @@ private struct SwissPageCell: View, Equatable {
     let onSelect: () -> Void
     let onOpenEditor: () -> Void
     let onRotate: () -> Void
+    let onMarkReviewed: () -> Void
+    let onDelete: () -> Void
 
     @State private var isHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Top monospace index rail
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Text(String(format: "%03d", page.page_index + 1))
                     .font(SwissType.monoDigits(10, weight: isSelected ? .bold : .medium))
                     .foregroundStyle(isSelected ? p.inkPrimary : p.inkSecondary)
+
+                if page.effectiveRotationDeg != 0 {
+                    Text("\(page.effectiveRotationDeg)°")
+                        .font(SwissType.monoDigits(8.5, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(p.ruleSubtle)
+                        .clipShape(RoundedRectangle(cornerRadius: 2))
+                }
 
                 Spacer()
 
@@ -841,13 +1148,13 @@ private struct SwissPageCell: View, Equatable {
                         Rectangle()
                             .fill(p.signalOrange)
                             .frame(width: 5, height: 5)
-                        Text("REV")
-                            .font(SwissType.monoLabel(9, weight: .bold))
+                        Text("要確認")
+                            .font(SwissType.ui(9.5, weight: .bold))
                             .foregroundStyle(p.signalOrange)
                     }
                 } else {
-                    Text(page.is_color ? "CLR" : "GRY")
-                        .font(SwissType.monoLabel(9, weight: .medium))
+                    Text(page.is_color ? "カラー" : "グレー")
+                        .font(SwissType.ui(9.5, weight: .medium))
                         .foregroundStyle(p.inkTertiary)
                 }
             }
@@ -916,7 +1223,7 @@ private struct SwissPageCell: View, Equatable {
                                 .clipShape(RoundedRectangle(cornerRadius: 3))
                             }
                             .buttonStyle(.plain)
-                            .help("6点曲面スタジオを開く")
+                            .help("ゆがみ・色味を手動補正")
                         }
                         .padding(6)
                     }
@@ -936,24 +1243,20 @@ private struct SwissPageCell: View, Equatable {
             )
             .offset(y: isHovered && !reduceMotion ? -3 : 0)
 
-            // Bottom subtle reason line (never clutters clean pages)
+            // Bottom subtle reason line (never collides with rotation badge)
             HStack {
                 if let reason = page.review_reasons.first {
                     Text(reason)
                         .font(SwissType.ui(9.5, weight: .medium))
                         .foregroundStyle(p.signalOrange)
                         .lineLimit(1)
+                        .help(reason)
                 } else {
-                    Text(page.has_ocr ? "OCR READY" : (page.dewarp_mode == "manual_6pt" ? "MANUAL 6PT" : "AUTO DEWARP"))
-                        .font(SwissType.monoLabel(9))
+                    Text(page.has_ocr ? "文字認識済み" : (page.dewarp_mode == "manual_6pt" ? "手動補正" : "自動補正"))
+                        .font(SwissType.ui(9.5))
                         .foregroundStyle(page.has_ocr ? p.statusGreen : p.inkTertiary)
                 }
-                Spacer()
-                if page.effectiveRotationDeg != 0 {
-                    Text("\(page.effectiveRotationDeg)°")
-                        .font(SwissType.monoDigits(9, weight: .medium))
-                        .foregroundStyle(p.inkTertiary)
-                }
+                Spacer(minLength: 0)
             }
         }
         .padding(14)
@@ -965,6 +1268,24 @@ private struct SwissPageCell: View, Equatable {
             Rectangle().fill(p.ruleLine).frame(height: 1)
         }
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "ページ \(page.page_index + 1), \(page.needs_review ? "要確認" : "基準クリア")"
+                + (page.review_reasons.first.map { ", \($0)" } ?? "")
+        )
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            onSelect()
+        }
+        .contextMenu {
+            Button("ゆがみ・色味を手動補正", action: onOpenEditor)
+            Button("90°回転", action: onRotate)
+            if page.needs_review {
+                Button("問題なし（確認済みにする）", action: onMarkReviewed)
+            }
+            Divider()
+            Button("このページを削除…", role: .destructive, action: onDelete)
+        }
         .opacity(revealed ? 1 : 0)
         .offset(y: revealed || reduceMotion ? 0 : 10)
         .animation(
@@ -984,6 +1305,187 @@ private struct SwissPageCell: View, Equatable {
         }
         .onTapGesture(count: 1) {
             onSelect()
+        }
+    }
+}
+
+// MARK: - Book Metadata Edit Sheet
+
+private struct BookMetaEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    let project: ProjectSummary
+    let onSave: (String, String, String) -> Void
+
+    @State private var title: String
+    @State private var writingMode: String
+    @State private var bindingDirection: String
+
+    init(project: ProjectSummary, onSave: @escaping (String, String, String) -> Void) {
+        self.project = project
+        self.onSave = onSave
+        _title = State(initialValue: project.title)
+        _writingMode = State(initialValue: project.writing_mode)
+        _bindingDirection = State(initialValue: project.binding_direction)
+    }
+
+    var body: some View {
+        let p = SwissPalette.forScheme(scheme)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                SwissSectionLabel(code: "BOOK", title: "書籍設定")
+                Text("名前・綴じ方向の変更")
+                    .font(SwissType.ui(15, weight: .semibold))
+                    .foregroundStyle(p.inkPrimary)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(p.chromeBg.opacity(0.65))
+
+            Rectangle().fill(p.ruleLine).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("書籍タイトル")
+                        .font(SwissType.ui(10.5, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary)
+                    TextField("書籍タイトル", text: $title)
+                        .textFieldStyle(.plain)
+                        .font(SwissType.ui(13, weight: .medium))
+                        .foregroundStyle(p.inkPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(p.cardBg)
+                        .overlay(Rectangle().stroke(p.ruleLine, lineWidth: 1))
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("組方向")
+                        .font(SwissType.ui(10.5, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary)
+                    SwissSegmentedControl(
+                        selection: $writingMode,
+                        options: [
+                            SwissSegmentedOption("horizontal", title: "横書き"),
+                            SwissSegmentedOption("vertical", title: "縦書き"),
+                        ],
+                        compact: true
+                    )
+                    .onChange(of: writingMode) { _, newVal in
+                        bindingDirection = (newVal == "vertical") ? "r2l" : "l2r"
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("綴じ方向")
+                        .font(SwissType.ui(10.5, weight: .semibold))
+                        .foregroundStyle(p.inkSecondary)
+                    SwissSegmentedControl(
+                        selection: $bindingDirection,
+                        options: [
+                            SwissSegmentedOption("l2r", title: "左綴じ"),
+                            SwissSegmentedOption("r2l", title: "右綴じ"),
+                        ],
+                        compact: true
+                    )
+                }
+            }
+            .padding(18)
+            .background(p.canvasBg)
+
+            Rectangle().fill(p.ruleLine).frame(height: 1)
+
+            HStack {
+                Button("キャンセル") {
+                    dismiss()
+                }
+                .buttonStyle(SwissButtonStyle(variant: .secondary))
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                Button("保存") {
+                    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        onSave(trimmed, writingMode, bindingDirection)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(SwissButtonStyle(variant: .primary))
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(p.chromeBg.opacity(0.65))
+        }
+        .frame(width: 400)
+        .background(p.canvasBg)
+    }
+}
+
+// MARK: - First-Time Help Guide Sheet
+
+private struct HelpGuideSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let p = SwissPalette.forScheme(scheme)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                SwissSectionLabel(code: "GUIDE", title: "使い方")
+                Text("Scan It! の基本ステップ")
+                    .font(SwissType.ui(15, weight: .semibold))
+                    .foregroundStyle(p.inkPrimary)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(p.chromeBg.opacity(0.65))
+
+            Rectangle().fill(p.ruleLine).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 14) {
+                stepRow("01", "本の写真を取り込む", "写真やフォルダを画面へドロップするか、「取り込む (⌘I)」から選びます。1ページ撮り・見開き撮りの両方に対応しています。", p: p)
+                stepRow("02", "「要確認」ページだけチェックする", "ゆがみ補正・背景の白抜き・指消しは自動で行われます。オレンジ枠の「要確認」タブを開き、気になるページだけ手動補正や差し替えを行ってください。", p: p)
+                stepRow("03", "PDF / テキストを書き出す", "右上の「書き出し (⌘E)」を押すと、文字検索できるPDFとMarkdownテキストを作成し、完了後にFinderで保存先を開きます。", p: p)
+            }
+            .padding(18)
+            .background(p.canvasBg)
+
+            Rectangle().fill(p.ruleLine).frame(height: 1)
+
+            HStack {
+                Spacer()
+                Button("閉じる") {
+                    dismiss()
+                }
+                .buttonStyle(SwissButtonStyle(variant: .primary))
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(p.chromeBg.opacity(0.65))
+        }
+        .frame(width: 460)
+        .background(p.canvasBg)
+    }
+
+    private func stepRow(_ num: String, _ title: String, _ desc: String, p: SwissPalette) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(num)
+                .font(SwissType.monoDigits(12, weight: .bold))
+                .foregroundStyle(p.signalOrange)
+                .frame(width: 24, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(SwissType.ui(12.5, weight: .semibold))
+                    .foregroundStyle(p.inkPrimary)
+                Text(desc)
+                    .font(SwissType.ui(11.5))
+                    .foregroundStyle(p.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }

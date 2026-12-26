@@ -484,6 +484,10 @@
           </select>
         </div>
       </div>
+      <label class="toggle-row">
+        <div><strong>指の自動除去（紙端の指・爪・影を修復）</strong><small>本を押さえた指先を検出し、周囲の紙面色で自然に補完します</small></div>
+        <input id="imp-remove-fingers" type="checkbox" checked />
+      </label>
     </div>
     <div class="modal-foot">
       <button id="import-cancel" class="btn">キャンセル</button>
@@ -770,6 +774,10 @@
     $("insp-page-num").textContent = `PAGE ${String(p.page_index + 1).padStart(3, "0")}`;
     const previewSrc = imgUrl(p.rendered_path || p.oriented_source_path || p.staged_path, p.updated_at);
     const toneMode = (p.overrides && p.overrides.tone_mode) || "auto";
+    const effRemoveFingers = (p.overrides && typeof p.overrides.remove_fingers === "boolean")
+      ? p.overrides.remove_fingers
+      : (state.currentMeta?.remove_fingers !== false);
+    const fingerStatus = p.finger_removed ? "REMOVED" : (effRemoveFingers ? "CLEAN" : "OFF");
     const reasonsHtml = p.needs_review && p.review_reasons?.length
       ? `<div class="review-box"><strong>要確認:</strong> ${p.review_reasons.map(escapeHtml).join(" / ")}</div>`
       : "";
@@ -782,6 +790,7 @@
         <div class="kv"><span class="kv-k">CURVATURE</span><span class="kv-v">${Number(p.curvature_score || 0).toFixed(3)}</span></div>
         <div class="kv"><span class="kv-k">ROTATION</span><span class="kv-v">${p.rotation_deg || 0}°</span></div>
         <div class="kv"><span class="kv-k">COLOR</span><span class="kv-v">${p.is_color ? "COLOR" : "GRAY"}</span></div>
+        <div class="kv"><span class="kv-k">FINGER</span><span class="kv-v">${fingerStatus}</span></div>
       </div>
       <div>
         <span class="field-label">トーン補正</span>
@@ -789,6 +798,13 @@
           ${[["auto","自動"],["color","カラー"],["gray","グレー"],["bw","白黒"]].map(([k,l]) =>
             `<button data-tone="${k}" class="${toneMode === k ? "active" : ""}">${l}</button>`
           ).join("")}
+        </div>
+      </div>
+      <div>
+        <span class="field-label">指の自動除去</span>
+        <div class="seg" style="width:100%;display:grid;grid-template-columns:repeat(2,1fr);">
+          <button data-rf="1" class="${effRemoveFingers ? "active" : ""}">ON</button>
+          <button data-rf="0" class="${!effRemoveFingers ? "active" : ""}">OFF</button>
         </div>
       </div>
       <div>
@@ -807,6 +823,9 @@
 
     $("insp-body").querySelectorAll("[data-tone]").forEach((btn) => {
       btn.addEventListener("click", () => replayCurrentPage({ tone_mode: btn.dataset.tone }));
+    });
+    $("insp-body").querySelectorAll("[data-rf]").forEach((btn) => {
+      btn.addEventListener("click", () => replayCurrentPage({ remove_fingers: btn.dataset.rf === "1" }));
     });
     $("insp-rot-l").addEventListener("click", () => rotateCurrentPage(-90));
     $("insp-rot-r").addEventListener("click", () => rotateCurrentPage(90));
@@ -859,6 +878,7 @@
       $("imp-binding").value = probe.binding_direction || "l2r";
       $("imp-layout").value = probe.layout || "single";
       $("imp-preset").value = probe.page_size_preset || "auto";
+      $("imp-remove-fingers").checked = true;
       $("import-summary").textContent = `写真 ${probe.photo_count} 枚 · 推定 ${probe.estimated_pages} ページ · ${probe.writing_mode === "vertical" ? "縦書き" : "横書き"} / ${probe.layout === "spread" ? "見開き" : "単ページ"}`;
       $("import-submit").disabled = false;
     } catch (e) {
@@ -881,6 +901,7 @@
         layout: $("imp-layout").value,
         page_size_preset: $("imp-preset").value,
         focal_length_norm: probe.focal_length_norm || 1.3,
+        remove_fingers: $("imp-remove-fingers").checked,
       });
       await openProject(created.project_id);
       await refreshHealthAndProjects();

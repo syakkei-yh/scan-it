@@ -116,19 +116,79 @@ def _save_page_outputs(img: np.ndarray, rendered_path: Path, thumb_path: Path) -
 def _materialize_oriented_source(
     store: ProjectStore, page: dict[str, Any], src_bgr: np.ndarray, rotation_deg: int
 ) -> str:
-    """Write an upright oriented source JPEG when rotation_deg != 0 so CurveEditorCanvas
-    always displays upright book coordinates; reuse staged_path when rotation_deg == 0."""
+    """Write an upright oriented source JPEG whenever rotation_deg != 0 or split_side != 'single'
+    so CurveEditorCanvas always displays exact upright coordinates matching single-page replay."""
     deg = int(rotation_deg) % 360
+    split_side = str(page.get("split_side") or "single")
     oriented_path = store.oriented_dir / f"{page['id']}.jpg"
-    if deg == 0:
+    if deg == 0 and split_side == "single":
         if oriented_path.exists():
             oriented_path.unlink(missing_ok=True)
         return str(page["staged_path"])
-    from .uvdoc_dewarper import rotate_image_cw
+    if deg != 0:
+        from .uvdoc_dewarper import rotate_image_cw
 
-    oriented_bgr = rotate_image_cw(src_bgr, deg)
+        oriented_bgr = rotate_image_cw(src_bgr, deg)
+    else:
+        oriented_bgr = src_bgr
     _write_jpeg(oriented_path, oriented_bgr, 94)
     return str(oriented_path)
+
+
+def _load_upright_spread(staged_path: Path) -> tuple[np.ndarray, int]:
+    """Load an unsplit 2-page spread and ensure landscape (upright) orientation."""
+    from .image_io import load_image_bgr
+
+    bgr = load_image_bgr(Path(staged_path))
+    h, w = bgr.shape[:2]
+    if h > w:
+        from .uvdoc_dewarper import rotate_image_cw
+
+        return rotate_image_cw(bgr, 90), 90
+    return bgr, 0
+
+
+def _materialize_spread_source(
+    store: ProjectStore,
+    pair_key: str,
+    spread_bgr: np.ndarray,
+    staged_path: str,
+    spread_rot: int,
+) -> str:
+    """Return the upright unsplit spread path; materialize in oriented_dir when rotated."""
+    if int(spread_rot) % 360 == 0:
+        return str(staged_path)
+    out_path = store.oriented_dir / f"spread_{pair_key}.jpg"
+    _write_jpeg(out_path, spread_bgr, 94)
+    return str(out_path)
+
+
+def _parse_calibration_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    raw = meta.get("calibration_json")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    raw_alt = meta.get("calibration")
+    if isinstance(raw_alt, dict):
+        return raw_alt
+    return {}
+
+
+def _extract_book_prior(calibration: dict[str, Any]) -> Optional[dict[str, Any]]:
+    if not calibration:
+        return None
+    prior = calibration.get("calibration_prior")
+    if isinstance(prior, dict) and prior:
+        return prior
+    if any(k in calibration for k in ("gutter_x_top", "gutter_x_bot", "margin_lr", "curvature")):
+        return calibration
+    return None
 
 
 def _load_split_source(page: dict[str, Any], binding_direction: str) -> tuple[np.ndarray, str]:
@@ -180,11 +240,15 @@ class BookEngineHandler:
             return {"projects": list_all_projects(self.projects_root)}
 
         if method == "create_project":
-            from .image_io import collect_and_sort_photos, stage_zero_copy
+            from .image_io import collect_and_sort_photos_with_skipped, stage_zero_copy
 
             raw_paths = [Path(p) for p in (params.get("paths") or [])]
-            metas = collect_and_sort_photos(raw_paths)
+            metas, skipped = collect_and_sort_photos_with_skipped(raw_paths)
             if not metas:
+                if skipped:
+                    raise ValueError(
+                        f"取り込める有効な画像がありません（破損・未ダウンロード等のファイル {len(skipped)} 件を除外）。"
+                    )
                 raise ValueError("取り込む画像がありません。")
 
             project_id = params.get("project_id") or f"book_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -196,25 +260,35 @@ class BookEngineHandler:
             page_size_preset = str(params.get("page_size_preset") or "auto")
             target_dpi = float(params.get("target_dpi") or 300.0)
             focal_norm = float(params.get("focal_length_norm") or 1.3)
+            remove_fingers = bool(params.get("remove_fingers", True))
+            book_profile = str(params.get("book_profile") or "reference")
+            tone_mode = str(params.get("tone_mode") or "auto")
+            calibration = params.get("calibration")
 
-            store.set_meta(
+            meta_kwargs: dict[str, Any] = dict(
                 project_id=project_id,
                 title=title,
                 writing_mode=writing_mode,
                 binding_direction=binding_direction,
                 layout=layout,
                 page_size_preset=page_size_preset,
+                book_profile=book_profile,
+                tone_mode=tone_mode,
                 target_dpi=target_dpi,
                 focal_length_norm=focal_norm,
+                remove_fingers=remove_fingers,
                 created_at=time.time(),
                 slimmed=False,
             )
+            if isinstance(calibration, dict):
+                meta_kwargs["calibration_json"] = json.dumps(calibration, ensure_ascii=False)
+            store.set_meta(**meta_kwargs)
 
             staged = stage_zero_copy([m.path for m in metas], store.staged_dir)
             page_idx = 0
             for meta_obj, staged_p in zip(metas, staged):
                 if layout == "spread":
-                    store.add_page(
+                    first_id = store.add_page(
                         page_index=page_idx,
                         source_path=str(meta_obj.path),
                         staged_path=str(staged_p),
@@ -222,13 +296,15 @@ class BookEngineHandler:
                         binding_side="left" if binding_direction == "r2l" else "right",
                     )
                     page_idx += 1
-                    store.add_page(
+                    second_id = store.add_page(
                         page_index=page_idx,
                         source_path=str(meta_obj.path),
                         staged_path=str(staged_p),
                         split_side="spread_second",
                         binding_side="right" if binding_direction == "r2l" else "left",
+                        paired_page_id=first_id,
                     )
+                    store.update_page(first_id, paired_page_id=second_id)
                     page_idx += 1
                 else:
                     store.add_page(
@@ -245,6 +321,8 @@ class BookEngineHandler:
                 "project_dir": str(store.project_dir),
                 "meta": store.get_meta(),
                 "pages": store.list_pages(),
+                "skipped_count": len(skipped),
+                "skipped_files": [p.name for p in skipped[:10]],
             }
 
         if method == "get_project":
@@ -255,10 +333,134 @@ class BookEngineHandler:
                 "pages": store.list_pages(only_needs_review=bool(params.get("only_needs_review", False))),
             }
 
+        if method == "calibrate_preview":
+            from .aglaia_plugins.physical_paper_detector import detect_spread_ten_points
+            from .image_io import collect_and_sort_photos_with_skipped, load_image_bgr
+            from .page_pipeline import (
+                PageProcessConfig,
+                extract_calibration_prior,
+                process_single_page,
+                process_spread_ten_points,
+                process_spread_unified,
+            )
+
+            raw_paths = [Path(p) for p in (params.get("paths") or [])]
+            metas, skipped = collect_and_sort_photos_with_skipped(raw_paths)
+            if not metas:
+                if skipped:
+                    raise ValueError(
+                        f"キャリブレーション可能な有効な画像がありません（破損・未ダウンロード等 {len(skipped)} 件を除外）。"
+                    )
+                raise ValueError("キャリブレーション対象の画像がありません。")
+
+            layout = str(params.get("layout") or "single")
+            writing_mode = str(params.get("writing_mode") or "horizontal")
+            binding_direction = str(params.get("binding_direction") or ("r2l" if writing_mode == "vertical" else "l2r"))
+            page_size_preset = str(params.get("page_size_preset") or "auto")
+            remove_fingers = bool(params.get("remove_fingers", True))
+            tone_mode = str(params.get("tone_mode") or "auto")
+            target_dpi = float(params.get("target_dpi") or 300.0)
+            focal_norm = float(params.get("focal_length_norm") or 1.3)
+
+            raw_sample_idx = params.get("sample_index")
+            if raw_sample_idx is None:
+                chosen_idx = 1 if len(metas) >= 3 else 0
+            else:
+                chosen_idx = max(0, min(int(raw_sample_idx), len(metas) - 1))
+
+            sample_path = metas[chosen_idx].path
+            cal_dir = self.projects_root / "_calibration_tmp"
+            cal_dir.mkdir(parents=True, exist_ok=True)
+            token = uuid.uuid4().hex[:10]
+            src_preview_path = cal_dir / f"src_{token}.jpg"
+
+            cfg = PageProcessConfig(
+                writing_mode=writing_mode,
+                binding_side="auto",
+                tone_mode=tone_mode,
+                target_dpi=target_dpi,
+                page_size_preset=page_size_preset,
+                focal_length=focal_norm,
+                remove_fingers=remove_fingers,
+            )
+
+            if layout == "spread":
+                spread_bgr, _ = _load_upright_spread(sample_path)
+                _write_jpeg(src_preview_path, spread_bgr, 92)
+
+                req_ten = params.get("ten_points_norm")
+                if isinstance(req_ten, list) and len(req_ten) == 10:
+                    ten_pts = [[float(pt[0]), float(pt[1])] for pt in req_ten]
+                    res_first, res_second = process_spread_ten_points(
+                        spread_bgr,
+                        ten_pts,
+                        cfg,
+                        binding_direction=binding_direction,
+                    )
+                else:
+                    res_first, res_second, ten_pts_out = process_spread_unified(
+                        spread_bgr,
+                        cfg,
+                        binding_direction=binding_direction,
+                    )
+                    ten_pts = [[float(pt[0]), float(pt[1])] for pt in ten_pts_out]
+                p1 = cal_dir / f"prev_{token}_0.jpg"
+                p2 = cal_dir / f"prev_{token}_1.jpg"
+                _write_jpeg(p1, res_first.image, 90)
+                _write_jpeg(p2, res_second.image, 90)
+                prior = extract_calibration_prior(ten_pts, None, tone_mode, remove_fingers)
+                return {
+                    "source_image_path": str(src_preview_path),
+                    "layout": "spread",
+                    "ten_points_norm": ten_pts,
+                    "six_points_norm": [],
+                    "preview_paths": [str(p1), str(p2)],
+                    "calibration_prior": prior,
+                    "photo_count": len(metas),
+                    "sample_index": chosen_idx,
+                }
+
+            src_bgr = load_image_bgr(sample_path)
+            req_six = params.get("six_points_norm")
+            overrides: dict[str, Any] = {}
+            if isinstance(req_six, list) and len(req_six) == 6:
+                overrides["six_points_norm"] = [[float(pt[0]), float(pt[1])] for pt in req_six]
+
+            res = process_single_page(src_bgr, cfg, manual_overrides=overrides)
+            if int(res.auto_rotation_deg) % 360 != 0:
+                from .uvdoc_dewarper import rotate_image_cw
+
+                oriented_src = rotate_image_cw(src_bgr, int(res.auto_rotation_deg) % 360)
+            else:
+                oriented_src = src_bgr
+            _write_jpeg(src_preview_path, oriented_src, 92)
+
+            p1 = cal_dir / f"prev_{token}_0.jpg"
+            _write_jpeg(p1, res.image, 90)
+            six_pts = [[float(pt[0]), float(pt[1])] for pt in (res.six_points_norm or [])]
+            prior = extract_calibration_prior(None, six_pts, tone_mode, remove_fingers)
+            return {
+                "source_image_path": str(src_preview_path),
+                "layout": "single",
+                "ten_points_norm": [],
+                "six_points_norm": six_pts,
+                "preview_paths": [str(p1)],
+                "calibration_prior": prior,
+                "photo_count": len(metas),
+                "sample_index": chosen_idx,
+            }
+
         if method == "run_batch":
             import numpy as np
+            from .aglaia_plugins.physical_paper_detector import detect_spread_ten_points
             from .anomaly_detector import evaluate_page_anomaly
-            from .page_pipeline import PageProcessConfig, process_single_page, resolve_target_canvas_px
+            from .page_pipeline import (
+                PageProcessConfig,
+                process_single_page,
+                process_spread_ten_points,
+                process_spread_unified,
+                resolve_target_canvas_px,
+            )
 
             project_id = str(params["project_id"])
             run_ocr = bool(params.get("run_ocr", False))
@@ -270,9 +472,17 @@ class BookEngineHandler:
 
             writing_mode = str(meta.get("writing_mode", "horizontal"))
             binding_direction = str(meta.get("binding_direction", "l2r"))
+            layout = str(meta.get("layout", "single"))
             target_dpi = float(meta.get("target_dpi", 300.0))
             preset = str(meta.get("page_size_preset", "auto"))
             focal_norm = float(meta.get("focal_length_norm", 1.3))
+            calibration = _parse_calibration_meta(meta)
+            calibration_prior = _extract_book_prior(calibration)
+            tone_mode = str(calibration.get("tone_mode") or meta.get("tone_mode") or "auto")
+            if "remove_fingers" in calibration and calibration["remove_fingers"] is not None:
+                remove_fingers = bool(calibration["remove_fingers"])
+            else:
+                remove_fingers = bool(meta.get("remove_fingers", True))
 
             fixed_canvas: Optional[tuple[int, int]] = None
             if preset != "auto":
@@ -281,84 +491,275 @@ class BookEngineHandler:
             last_good_six_pts: Optional[list[list[float]]] = None
             sharpness_history: list[float] = []
             ink_history: list[float] = []
+            error_count = 0
 
-            for i, page in enumerate(pages, start=1):
-                if not force and page["status"] == "done" and page.get("rendered_path") and Path(page["rendered_path"]).is_file():
+            def _is_done_cached(p: dict[str, Any]) -> bool:
+                return (
+                    not force
+                    and p["status"] == "done"
+                    and bool(p.get("rendered_path"))
+                    and Path(str(p["rendered_path"])).is_file()
+                )
+
+            def _has_single_override(p: dict[str, Any]) -> bool:
+                ov = p.get("overrides") or {}
+                six = ov.get("six_points_norm")
+                return isinstance(six, list) and len(six) == 6
+
+            idx = 0
+            while idx < total:
+                page = pages[idx]
+                next_page = pages[idx + 1] if (idx + 1) < total else None
+
+                is_spread_pair = (
+                    layout == "spread"
+                    and next_page is not None
+                    and page.get("split_side") in ("spread_first", "spread_second")
+                    and next_page.get("split_side") in ("spread_first", "spread_second")
+                    and page.get("staged_path") == next_page.get("staged_path")
+                    and (
+                        page.get("paired_page_id") in (None, next_page["id"])
+                        or next_page.get("paired_page_id") in (None, page["id"])
+                    )
+                    and not _has_single_override(page)
+                    and not _has_single_override(next_page)
+                )
+
+                if is_spread_pair and next_page is not None:
+                    pair_pages = [page, next_page]
+                    pair_done_indices = [idx + 1, idx + 2]
+                    if _is_done_cached(page) and _is_done_cached(next_page):
+                        for p_cached, done_i in zip(pair_pages, pair_done_indices):
+                            if p_cached.get("sharpness_score"):
+                                sharpness_history.append(float(p_cached["sharpness_score"]))
+                            emit({
+                                "event": "page_done",
+                                "project_id": project_id,
+                                "done": done_i,
+                                "total": total,
+                                "page": p_cached,
+                            })
+                        idx += 2
+                        continue
+
+                    try:
+                        # Ensure spread_first is matched to res_first and spread_second to res_second
+                        if page.get("split_side") == "spread_second" and next_page.get("split_side") == "spread_first":
+                            first_p, second_p = next_page, page
+                            done_map = {first_p["id"]: idx + 2, second_p["id"]: idx + 1}
+                        else:
+                            first_p, second_p = page, next_page
+                            done_map = {first_p["id"]: idx + 1, second_p["id"]: idx + 2}
+
+                        spread_bgr, spread_rot = _load_upright_spread(Path(first_p["staged_path"]))
+                        spread_src_path = _materialize_spread_source(
+                            store, first_p["id"], spread_bgr, first_p["staged_path"], spread_rot
+                        )
+                        spread_cfg = PageProcessConfig(
+                            writing_mode=writing_mode,
+                            binding_side="auto",
+                            tone_mode=tone_mode,
+                            target_dpi=target_dpi,
+                            page_size_preset=preset,
+                            fixed_canvas_px=fixed_canvas,
+                            focal_length=focal_norm,
+                            remove_fingers=remove_fingers,
+                        )
+                        res_first, res_second, ten_pts_out = process_spread_unified(
+                            spread_bgr,
+                            spread_cfg,
+                            binding_direction=binding_direction,
+                            book_prior=calibration_prior,
+                        )
+                        ten_pts = [[float(pt[0]), float(pt[1])] for pt in ten_pts_out]
+                        if fixed_canvas is None:
+                            fixed_canvas = (res_first.image.shape[1], res_first.image.shape[0])
+                        pair_results = [(first_p, res_first), (second_p, res_second)]
+
+                        for p_item, res in pair_results:
+                            if fixed_canvas is None:
+                                fixed_canvas = (res.image.shape[1], res.image.shape[0])
+                            sharpness_history.append(res.sharpness_score)
+                            ink_history.append(res.ink_density)
+
+                            rendered_path = store.rendered_dir / f"{p_item['id']}.jpg"
+                            thumb_path = store.thumbs_dir / f"{p_item['id']}_thumb.jpg"
+                            _save_page_outputs(res.image, rendered_path, thumb_path)
+
+                            ocr_obj = None
+                            if run_ocr:
+                                from .hybrid_ocr import recognize_page
+
+                                ocr_obj = recognize_page(res.image, writing_mode=writing_mode)
+
+                            med_sharp = float(np.median(sharpness_history)) if len(sharpness_history) >= 3 else None
+                            med_ink = float(np.median(ink_history)) if len(ink_history) >= 3 else None
+                            anomaly = evaluate_page_anomaly(
+                                fallback_used=res.fallback_used,
+                                finger_detected=res.finger_detected,
+                                curvature_score=res.curvature_score,
+                                sharpness_score=res.sharpness_score,
+                                book_median_sharpness=med_sharp,
+                                ocr_confidence=ocr_obj.mean_confidence if ocr_obj else None,
+                                ocr_char_count=len(ocr_obj.full_text) if ocr_obj else None,
+                                ink_density=res.ink_density,
+                                book_median_ink=med_ink,
+                                edge_residue_ratio=res.edge_residue_ratio,
+                            )
+
+                            store.update_page(
+                                p_item["id"],
+                                status="done",
+                                rendered_path=str(rendered_path),
+                                thumb_path=str(thumb_path),
+                                is_color=1 if res.is_color else 0,
+                                dewarp_mode=res.dewarp_mode,
+                                curvature_score=res.curvature_score,
+                                sharpness_score=res.sharpness_score,
+                                needs_review=1 if anomaly.needs_review else 0,
+                                review_reasons_json=json.dumps(anomaly.reasons, ensure_ascii=False),
+                                six_points_json=json.dumps(res.six_points_norm),
+                                ten_points_json=json.dumps(ten_pts),
+                                spread_source_path=spread_src_path,
+                                rotation_deg=int(spread_rot) % 360,
+                                finger_removed=1 if res.finger_removed else 0,
+                                ocr_json=json.dumps(ocr_obj.to_dict(), ensure_ascii=False) if ocr_obj else None,
+                            )
+                            updated = store.get_page(p_item["id"])
+                            emit({
+                                "event": "page_done",
+                                "project_id": project_id,
+                                "done": done_map[p_item["id"]],
+                                "total": total,
+                                "page": updated,
+                            })
+                    except Exception as exc:
+                        for p_item, done_i in zip(pair_pages, pair_done_indices):
+                            error_count += 1
+                            store.update_page(
+                                p_item["id"],
+                                status="error",
+                                needs_review=1,
+                                review_reasons_json=json.dumps([f"読み込み・処理エラー: {exc}"], ensure_ascii=False),
+                            )
+                            updated = store.get_page(p_item["id"])
+                            emit({
+                                "event": "page_done",
+                                "project_id": project_id,
+                                "done": done_i,
+                                "total": total,
+                                "page": updated,
+                                "error": str(exc),
+                            })
+
+                    idx += 2
+                    if idx % 20 == 0 or (idx - 1) % 20 == 0:
+                        gc.collect()
+                        mem_mb = current_phys_footprint_mb()
+                        if mem_mb > MEMORY_LIMIT_MB:
+                            emit({"event": "memory_high", "phys_footprint_mb": mem_mb})
+                    continue
+
+                # Single-page (or unpaired / manual-override) path
+                i = idx + 1
+                if _is_done_cached(page):
                     if page.get("sharpness_score"):
                         sharpness_history.append(float(page["sharpness_score"]))
                     emit({"event": "page_done", "project_id": project_id, "done": i, "total": total, "page": page})
+                    idx += 1
                     continue
 
-                src_bgr, b_side = _load_split_source(page, binding_direction)
-                cfg = PageProcessConfig(
-                    writing_mode=writing_mode,
-                    binding_side=b_side,
-                    tone_mode="auto",
-                    target_dpi=target_dpi,
-                    page_size_preset=preset,
-                    fixed_canvas_px=fixed_canvas,
-                    focal_length=focal_norm,
-                )
-                res = process_single_page(
-                    src_bgr,
-                    cfg,
-                    manual_overrides=page.get("overrides"),
-                    neighbor_six_points=last_good_six_pts,
-                )
+                try:
+                    src_bgr, b_side = _load_split_source(page, binding_direction)
+                    cfg = PageProcessConfig(
+                        writing_mode=writing_mode,
+                        binding_side=b_side,
+                        tone_mode=tone_mode,
+                        target_dpi=target_dpi,
+                        page_size_preset=preset,
+                        fixed_canvas_px=fixed_canvas,
+                        focal_length=focal_norm,
+                        remove_fingers=remove_fingers,
+                    )
+                    res = process_single_page(
+                        src_bgr,
+                        cfg,
+                        manual_overrides=page.get("overrides"),
+                        neighbor_six_points=last_good_six_pts,
+                    )
 
-                if fixed_canvas is None:
-                    fixed_canvas = (res.image.shape[1], res.image.shape[0])
-                if not res.fallback_used and res.six_points_norm:
-                    last_good_six_pts = res.six_points_norm
-                sharpness_history.append(res.sharpness_score)
-                ink_history.append(res.ink_density)
+                    if fixed_canvas is None:
+                        fixed_canvas = (res.image.shape[1], res.image.shape[0])
+                    if not res.fallback_used and res.six_points_norm:
+                        last_good_six_pts = res.six_points_norm
+                    sharpness_history.append(res.sharpness_score)
+                    ink_history.append(res.ink_density)
 
-                rendered_path = store.rendered_dir / f"{page['id']}.jpg"
-                thumb_path = store.thumbs_dir / f"{page['id']}_thumb.jpg"
-                _save_page_outputs(res.image, rendered_path, thumb_path)
-                oriented_source_path = _materialize_oriented_source(store, page, src_bgr, res.auto_rotation_deg)
+                    rendered_path = store.rendered_dir / f"{page['id']}.jpg"
+                    thumb_path = store.thumbs_dir / f"{page['id']}_thumb.jpg"
+                    _save_page_outputs(res.image, rendered_path, thumb_path)
+                    oriented_source_path = _materialize_oriented_source(store, page, src_bgr, res.auto_rotation_deg)
 
-                ocr_obj = None
-                if run_ocr:
-                    from .hybrid_ocr import recognize_page
+                    ocr_obj = None
+                    if run_ocr:
+                        from .hybrid_ocr import recognize_page
 
-                    ocr_obj = recognize_page(res.image, writing_mode=writing_mode)
+                        ocr_obj = recognize_page(res.image, writing_mode=writing_mode)
 
-                med_sharp = float(np.median(sharpness_history)) if len(sharpness_history) >= 3 else None
-                med_ink = float(np.median(ink_history)) if len(ink_history) >= 3 else None
-                anomaly = evaluate_page_anomaly(
-                    fallback_used=res.fallback_used,
-                    finger_detected=res.finger_detected,
-                    curvature_score=res.curvature_score,
-                    sharpness_score=res.sharpness_score,
-                    book_median_sharpness=med_sharp,
-                    ocr_confidence=ocr_obj.mean_confidence if ocr_obj else None,
-                    ocr_char_count=len(ocr_obj.full_text) if ocr_obj else None,
-                    ink_density=res.ink_density,
-                    book_median_ink=med_ink,
-                    edge_residue_ratio=res.edge_residue_ratio,
-                )
+                    med_sharp = float(np.median(sharpness_history)) if len(sharpness_history) >= 3 else None
+                    med_ink = float(np.median(ink_history)) if len(ink_history) >= 3 else None
+                    anomaly = evaluate_page_anomaly(
+                        fallback_used=res.fallback_used,
+                        finger_detected=res.finger_detected,
+                        curvature_score=res.curvature_score,
+                        sharpness_score=res.sharpness_score,
+                        book_median_sharpness=med_sharp,
+                        ocr_confidence=ocr_obj.mean_confidence if ocr_obj else None,
+                        ocr_char_count=len(ocr_obj.full_text) if ocr_obj else None,
+                        ink_density=res.ink_density,
+                        book_median_ink=med_ink,
+                        edge_residue_ratio=res.edge_residue_ratio,
+                    )
 
-                store.update_page(
-                    page["id"],
-                    status="done",
-                    rendered_path=str(rendered_path),
-                    thumb_path=str(thumb_path),
-                    is_color=1 if res.is_color else 0,
-                    dewarp_mode=res.dewarp_mode,
-                    curvature_score=res.curvature_score,
-                    sharpness_score=res.sharpness_score,
-                    needs_review=1 if anomaly.needs_review else 0,
-                    review_reasons_json=json.dumps(anomaly.reasons, ensure_ascii=False),
-                    six_points_json=json.dumps(res.six_points_norm),
-                    rotation_deg=int(res.auto_rotation_deg) % 360,
-                    oriented_source_path=oriented_source_path,
-                    ocr_json=json.dumps(ocr_obj.to_dict(), ensure_ascii=False) if ocr_obj else None,
-                )
+                    store.update_page(
+                        page["id"],
+                        status="done",
+                        rendered_path=str(rendered_path),
+                        thumb_path=str(thumb_path),
+                        is_color=1 if res.is_color else 0,
+                        dewarp_mode=res.dewarp_mode,
+                        curvature_score=res.curvature_score,
+                        sharpness_score=res.sharpness_score,
+                        needs_review=1 if anomaly.needs_review else 0,
+                        review_reasons_json=json.dumps(anomaly.reasons, ensure_ascii=False),
+                        six_points_json=json.dumps(res.six_points_norm),
+                        rotation_deg=int(res.auto_rotation_deg) % 360,
+                        oriented_source_path=oriented_source_path,
+                        finger_removed=1 if res.finger_removed else 0,
+                        ocr_json=json.dumps(ocr_obj.to_dict(), ensure_ascii=False) if ocr_obj else None,
+                    )
 
-                updated = store.get_page(page["id"])
-                emit({"event": "page_done", "project_id": project_id, "done": i, "total": total, "page": updated})
+                    updated = store.get_page(page["id"])
+                    emit({"event": "page_done", "project_id": project_id, "done": i, "total": total, "page": updated})
+                except Exception as exc:
+                    error_count += 1
+                    store.update_page(
+                        page["id"],
+                        status="error",
+                        needs_review=1,
+                        review_reasons_json=json.dumps([f"読み込み・処理エラー: {exc}"], ensure_ascii=False),
+                    )
+                    updated = store.get_page(page["id"])
+                    emit({
+                        "event": "page_done",
+                        "project_id": project_id,
+                        "done": i,
+                        "total": total,
+                        "page": updated,
+                        "error": str(exc),
+                    })
 
+                idx += 1
                 # Memory hygiene every 20 pages on 8GB M1 Mac
                 if i % 20 == 0:
                     gc.collect()
@@ -369,9 +770,126 @@ class BookEngineHandler:
             return {
                 "project_id": project_id,
                 "total_pages": total,
+                "error_count": error_count,
                 "needs_review_count": len(store.list_pages(only_needs_review=True)),
                 "phys_footprint_mb": current_phys_footprint_mb(),
             }
+
+        if method == "replay_spread":
+            from .page_pipeline import PageProcessConfig, process_spread_ten_points
+
+            project_id = str(params["project_id"])
+            page_id = str(params["page_id"])
+            raw_ten = params.get("ten_points_norm")
+            if not isinstance(raw_ten, list) or len(raw_ten) != 10:
+                raise ValueError("ten_points_norm は10点の [x, y] 配列である必要があります。")
+            ten_pts = [[float(pt[0]), float(pt[1])] for pt in raw_ten]
+            re_ocr = bool(params.get("re_ocr", False))
+
+            store = self._store(project_id)
+            meta = store.get_meta()
+            page = store.get_page(page_id)
+            if not page:
+                raise ValueError(f"ページが見つかりません: {page_id}")
+
+            # Find paired spread sibling via paired_page_id or matching staged_path
+            sibling = None
+            paired_id = page.get("paired_page_id")
+            if paired_id:
+                sibling = store.get_page(str(paired_id))
+            if sibling is None:
+                for cand in store.list_pages():
+                    if cand["id"] != page_id and cand.get("staged_path") == page.get("staged_path"):
+                        sibling = cand
+                        break
+
+            if sibling is not None:
+                if page.get("split_side") == "spread_first" or sibling.get("split_side") == "spread_second":
+                    first_page, second_page = page, sibling
+                elif page.get("split_side") == "spread_second" or sibling.get("split_side") == "spread_first":
+                    first_page, second_page = sibling, page
+                elif int(page["page_index"]) <= int(sibling["page_index"]):
+                    first_page, second_page = page, sibling
+                else:
+                    first_page, second_page = sibling, page
+            else:
+                first_page, second_page = page, None
+
+            writing_mode = str(meta.get("writing_mode", "horizontal"))
+            binding_direction = str(meta.get("binding_direction", "l2r"))
+            target_dpi = float(meta.get("target_dpi", 300.0))
+            preset = str(meta.get("page_size_preset", "auto"))
+            calibration = _parse_calibration_meta(meta)
+
+            tone_mode = str(params.get("tone_mode") or calibration.get("tone_mode") or meta.get("tone_mode") or "auto")
+            if params.get("remove_fingers") is not None:
+                remove_fingers = bool(params["remove_fingers"])
+            elif "remove_fingers" in calibration and calibration["remove_fingers"] is not None:
+                remove_fingers = bool(calibration["remove_fingers"])
+            else:
+                remove_fingers = bool(meta.get("remove_fingers", True))
+
+            spread_bgr, spread_rot = _load_upright_spread(Path(first_page["staged_path"]))
+            spread_src_path = _materialize_spread_source(
+                store, first_page["id"], spread_bgr, first_page["staged_path"], spread_rot
+            )
+
+            cfg = PageProcessConfig(
+                writing_mode=writing_mode,
+                binding_side="auto",
+                tone_mode=tone_mode,
+                target_dpi=target_dpi,
+                page_size_preset=preset,
+                focal_length=float(meta.get("focal_length_norm", 1.3)),
+                remove_fingers=remove_fingers,
+            )
+            res_first, res_second = process_spread_ten_points(
+                spread_bgr,
+                ten_pts,
+                cfg,
+                binding_direction=binding_direction,
+            )
+
+            targets: list[tuple[dict[str, Any], Any]] = [(first_page, res_first)]
+            if second_page is not None:
+                targets.append((second_page, res_second))
+
+            updated_pages: list[dict[str, Any]] = []
+            for p_item, res in targets:
+                pid = p_item["id"]
+                rendered_path = store.rendered_dir / f"{pid}.jpg"
+                thumb_path = store.thumbs_dir / f"{pid}_thumb.jpg"
+                _save_page_outputs(res.image, rendered_path, thumb_path)
+
+                ocr_obj = None
+                if re_ocr:
+                    from .hybrid_ocr import recognize_page
+
+                    ocr_obj = recognize_page(res.image, writing_mode=writing_mode)
+
+                store.update_page(
+                    pid,
+                    status="done",
+                    rendered_path=str(rendered_path),
+                    thumb_path=str(thumb_path),
+                    is_color=1 if res.is_color else 0,
+                    dewarp_mode=res.dewarp_mode,
+                    curvature_score=res.curvature_score,
+                    sharpness_score=res.sharpness_score,
+                    needs_review=0,
+                    review_reasons_json="[]",
+                    six_points_json=json.dumps(res.six_points_norm),
+                    ten_points_json=json.dumps(ten_pts),
+                    spread_source_path=spread_src_path,
+                    rotation_deg=int(spread_rot) % 360,
+                    finger_removed=1 if res.finger_removed else 0,
+                    ocr_json=json.dumps(ocr_obj.to_dict(), ensure_ascii=False) if ocr_obj else None,
+                )
+                updated = store.get_page(pid)
+                if updated is not None:
+                    updated_pages.append(updated)
+
+            return {"pages": updated_pages, "ten_points_norm": ten_pts}
 
         if method == "replay_page":
             from .page_pipeline import PageProcessConfig, process_single_page
@@ -402,14 +920,17 @@ class BookEngineHandler:
             else:
                 target_rot = int(page.get("rotation_deg") or 0) % 360
 
+            meta_rf = bool(meta.get("remove_fingers", True))
+            default_tone = str(meta.get("tone_mode") or "auto")
             src_bgr, b_side = _load_split_source(page, binding_direction)
             cfg = PageProcessConfig(
                 writing_mode=writing_mode,
                 binding_side=b_side,
-                tone_mode=str(overrides.get("tone_mode") or "auto"),
+                tone_mode=str(overrides.get("tone_mode") or default_tone),
                 target_dpi=target_dpi,
                 page_size_preset=preset,
                 focal_length=float(meta.get("focal_length_norm", 1.3)),
+                remove_fingers=meta_rf,
             )
             res = process_single_page(
                 src_bgr,
@@ -442,6 +963,7 @@ class BookEngineHandler:
                 overrides_json=json.dumps(overrides, ensure_ascii=False),
                 rotation_deg=int(res.auto_rotation_deg) % 360,
                 oriented_source_path=oriented_source_path,
+                finger_removed=1 if res.finger_removed else 0,
                 ocr_json=json.dumps(ocr_obj.to_dict(), ensure_ascii=False) if ocr_obj else None,
             )
             return {"page": store.get_page(page_id)}
@@ -460,11 +982,16 @@ class BookEngineHandler:
             old_oriented = store.oriented_dir / f"{page_id}.jpg"
             if old_oriented.exists():
                 old_oriented.unlink(missing_ok=True)
+            if page.get("paired_page_id"):
+                store.update_page(str(page["paired_page_id"]), paired_page_id=None)
             store.update_page(
                 page_id,
                 source_path=str(new_source),
                 staged_path=str(staged),
                 split_side="single",
+                paired_page_id=None,
+                ten_points_json="[]",
+                spread_source_path=None,
                 status="pending",
                 overrides_json="{}",
                 rotation_deg=0,
@@ -475,6 +1002,53 @@ class BookEngineHandler:
         if method == "reorder_pages":
             store = self._store(str(params["project_id"]))
             store.reorder_pages(list(params["ordered_page_ids"]))
+            return {"ok": True, "pages": store.list_pages()}
+
+        if method == "update_project_meta":
+            project_id = str(params["project_id"])
+            store = self._store(project_id)
+            updates: dict[str, Any] = {}
+            if "title" in params and params["title"] is not None:
+                new_title = str(params["title"]).strip()
+                if new_title:
+                    updates["title"] = new_title
+            if "writing_mode" in params and params["writing_mode"] in ("horizontal", "vertical"):
+                updates["writing_mode"] = str(params["writing_mode"])
+            if "binding_direction" in params and params["binding_direction"] in ("l2r", "r2l"):
+                updates["binding_direction"] = str(params["binding_direction"])
+            if updates:
+                store.set_meta(**updates)
+            return {"project_id": project_id, "meta": store.get_meta()}
+
+        if method == "delete_project":
+            import shutil
+
+            project_id = str(params["project_id"]).strip()
+            if not project_id or "/" in project_id or "\\" in project_id or project_id in (".", ".."):
+                raise ValueError("無効なプロジェクトIDです。")
+            target_dir = (self.projects_root / project_id).resolve()
+            root_resolved = self.projects_root.resolve()
+            if root_resolved not in target_dir.parents:
+                raise ValueError("プロジェクトディレクトリの検証に失敗しました。")
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            return {"ok": True, "project_id": project_id}
+
+        if method == "mark_page_reviewed":
+            project_id = str(params["project_id"])
+            page_id = str(params["page_id"])
+            store = self._store(project_id)
+            if not store.get_page(page_id):
+                raise ValueError(f"ページが見つかりません: {page_id}")
+            store.update_page(page_id, needs_review=0, review_reasons_json="[]")
+            return {"page": store.get_page(page_id)}
+
+        if method == "delete_page":
+            project_id = str(params["project_id"])
+            page_id = str(params["page_id"])
+            store = self._store(project_id)
+            if not store.delete_page(page_id):
+                raise ValueError(f"ページが見つかりません: {page_id}")
             return {"ok": True, "pages": store.list_pages()}
 
         if method == "run_ocr_batch":

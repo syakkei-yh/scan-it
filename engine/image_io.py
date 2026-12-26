@@ -231,8 +231,10 @@ def read_photo_metadata(path: Path) -> PhotoMetadata:
     )
 
 
-def collect_and_sort_photos(paths: Iterable[Path]) -> list[PhotoMetadata]:
-    """Collect image files from files/folders and sort by EXIF DateTimeOriginal, then name."""
+def collect_and_sort_photos_with_skipped(paths: Iterable[Path]) -> tuple[list[PhotoMetadata], list[Path]]:
+    """Collect valid image files from files/folders, skipping unreadable/corrupted stubs
+    (e.g. 135-byte macOS Photos/iCloud placeholder plists with .heic extension),
+    and sort valid photos by EXIF DateTimeOriginal, then name."""
     found: list[Path] = []
     for raw in paths:
         p = Path(raw)
@@ -243,9 +245,23 @@ def collect_and_sort_photos(paths: Iterable[Path]) -> list[PhotoMetadata]:
         elif p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
             found.append(p)
 
-    metas = [read_photo_metadata(p) for p in found]
-    metas.sort(key=lambda m: (m.captured_at, m.path.name.lower()))
-    return metas
+    valid: list[PhotoMetadata] = []
+    skipped: list[Path] = []
+    for p in found:
+        meta = read_photo_metadata(p)
+        if meta.width > 0 and meta.height > 0:
+            valid.append(meta)
+        else:
+            skipped.append(p)
+
+    valid.sort(key=lambda m: (m.captured_at, m.path.name.lower()))
+    return valid, skipped
+
+
+def collect_and_sort_photos(paths: Iterable[Path]) -> list[PhotoMetadata]:
+    """Collect valid image files from files/folders and sort by EXIF DateTimeOriginal, then name."""
+    valid, _ = collect_and_sort_photos_with_skipped(paths)
+    return valid
 
 
 def stage_zero_copy(src_paths: list[Path], staging_dir: Path) -> list[Path]:

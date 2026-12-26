@@ -43,6 +43,40 @@ struct BookPDFStudioApp: App {
             }
         }
         .windowStyle(.automatic)
-        .windowToolbarStyle(.unified(showsTitle: true))
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("写真を取り込んで新規作成…") {
+                    appState.openPhotoPicker()
+                }
+                .keyboardShortcut("i", modifiers: [.command])
+                .disabled(appState.isBusy)
+
+                Divider()
+
+                Button("PDF / テキストを書き出し…") {
+                    appState.showExportSheet = true
+                }
+                .keyboardShortcut("e", modifiers: [.command])
+                .disabled(appState.isBusy || appState.pages.isEmpty)
+            }
+
+            CommandGroup(after: .sidebar) {
+                Button(appState.isInspectorPresented ? "検品パネルを隠す" : "検品パネルを表示") {
+                    appState.isInspectorPresented.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
+
+                if !appState.pages.isEmpty {
+                    Toggle("要確認ページのみ表示", isOn: $appState.onlyNeedsReview)
+                }
+            }
+
+            CommandGroup(replacing: .help) {
+                Button("Scan It! の使い方ガイド") {
+                    appState.showHelpGuide = true
+                }
+            }
+        }
     }
 }
