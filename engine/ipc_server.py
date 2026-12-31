@@ -135,17 +135,33 @@ def _materialize_oriented_source(
     return str(oriented_path)
 
 
-def _load_upright_spread(staged_path: Path) -> tuple[np.ndarray, int]:
+def _load_upright_spread(staged_path: Path, max_dim: Optional[int] = None) -> tuple[np.ndarray, int]:
     """Load an unsplit 2-page spread and ensure landscape (upright) orientation."""
     from .image_io import load_image_bgr
 
-    bgr = load_image_bgr(Path(staged_path))
+    bgr = load_image_bgr(Path(staged_path), max_dim=max_dim)
     h, w = bgr.shape[:2]
     if h > w:
         from .uvdoc_dewarper import rotate_image_cw
 
         return rotate_image_cw(bgr, 90), 90
     return bgr, 0
+
+
+def _cleanup_calibration_tmp(cal_dir: Path, keep_latest: int = 6) -> None:
+    """Keep _calibration_tmp lean by pruning old preview JPEGs."""
+    try:
+        files = sorted(
+            (p for p in cal_dir.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        now = time.time()
+        for idx, p in enumerate(files):
+            if idx >= keep_latest or (now - p.stat().st_mtime) > 7200.0:
+                p.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _materialize_spread_source(
@@ -191,11 +207,19 @@ def _extract_book_prior(calibration: dict[str, Any]) -> Optional[dict[str, Any]]
     return None
 
 
-def _load_split_source(page: dict[str, Any], binding_direction: str) -> tuple[np.ndarray, str]:
+def _load_split_source(
+    page: dict[str, Any],
+    binding_direction: str,
+    max_dim: Optional[int] = None,
+    spread_max_dim: Optional[int] = None,
+) -> tuple[np.ndarray, str]:
     from .image_io import load_image_bgr
 
-    bgr = load_image_bgr(Path(page["staged_path"]))
     split_side = page.get("split_side", "single")
+    effective_max_dim = (
+        spread_max_dim if split_side in ("spread_first", "spread_second") and spread_max_dim is not None else max_dim
+    )
+    bgr = load_image_bgr(Path(page["staged_path"]), max_dim=effective_max_dim)
     if split_side in ("spread_first", "spread_second"):
         from .aglaia_plugins.physical_paper_detector import split_spread_image
 
@@ -371,6 +395,7 @@ class BookEngineHandler:
             sample_path = metas[chosen_idx].path
             cal_dir = self.projects_root / "_calibration_tmp"
             cal_dir.mkdir(parents=True, exist_ok=True)
+            _cleanup_calibration_tmp(cal_dir, keep_latest=6)
             token = uuid.uuid4().hex[:10]
             src_preview_path = cal_dir / f"src_{token}.jpg"
 
@@ -485,10 +510,35 @@ class BookEngineHandler:
                 remove_fingers = bool(meta.get("remove_fingers", True))
 
             fixed_canvas: Optional[tuple[int, int]] = None
+            auto_canvas_samples: list[tuple[int, int]] = []
             if preset != "auto":
                 fixed_canvas = resolve_target_canvas_px(preset, target_dpi, (1748, 2480))
+            spread_max_dim = (
+                max(3600, int(round(fixed_canvas[0] * 2 * 1.18)))
+                if fixed_canvas is not None
+                else 3800
+            )
+            single_max_dim = (
+                max(2800, int(round(fixed_canvas[1] * 1.15)))
+                if fixed_canvas is not None
+                else 3000
+            )
+
+            def _maybe_lock_auto_canvas(w_px: int, h_px: int, ink_density: float) -> None:
+                nonlocal fixed_canvas
+                if preset != "auto" or fixed_canvas is not None:
+                    return
+                # Defer locking on sparse covers/chapter openers (<1.5% ink) so body pages dictate trim size
+                if ink_density >= 0.015:
+                    auto_canvas_samples.append((int(w_px), int(h_px)))
+                    if len(auto_canvas_samples) >= 3:
+                        med_w = int(round(float(np.median([s[0] for s in auto_canvas_samples]))))
+                        med_h = int(round(float(np.median([s[1] for s in auto_canvas_samples]))))
+                        fixed_canvas = (med_w, med_h)
 
             last_good_six_pts: Optional[list[list[float]]] = None
+            spread_half_w_history: list[float] = []
+            spread_height_history: list[float] = []
             sharpness_history: list[float] = []
             ink_history: list[float] = []
             error_count = 0
@@ -551,7 +601,7 @@ class BookEngineHandler:
                             first_p, second_p = page, next_page
                             done_map = {first_p["id"]: idx + 1, second_p["id"]: idx + 2}
 
-                        spread_bgr, spread_rot = _load_upright_spread(Path(first_p["staged_path"]))
+                        spread_bgr, spread_rot = _load_upright_spread(Path(first_p["staged_path"]), max_dim=spread_max_dim)
                         spread_src_path = _materialize_spread_source(
                             store, first_p["id"], spread_bgr, first_p["staged_path"], spread_rot
                         )
@@ -565,20 +615,34 @@ class BookEngineHandler:
                             focal_length=focal_norm,
                             remove_fingers=remove_fingers,
                         )
+                        effective_prior: Optional[dict[str, Any]] = (
+                            dict(calibration_prior) if isinstance(calibration_prior, dict) else None
+                        )
+                        if len(spread_half_w_history) >= 3:
+                            if effective_prior is None:
+                                effective_prior = {}
+                            effective_prior["half_width_med"] = round(float(np.median(spread_half_w_history)), 5)
+                            effective_prior["page_height_med"] = round(float(np.median(spread_height_history)), 5)
                         res_first, res_second, ten_pts_out = process_spread_unified(
                             spread_bgr,
                             spread_cfg,
                             binding_direction=binding_direction,
-                            book_prior=calibration_prior,
+                            book_prior=effective_prior,
                         )
                         ten_pts = [[float(pt[0]), float(pt[1])] for pt in ten_pts_out]
-                        if fixed_canvas is None:
-                            fixed_canvas = (res_first.image.shape[1], res_first.image.shape[0])
+                        if len(ten_pts) == 10:
+                            tl_p, _, tm_p, _, tr_p, bl_p, _, bm_p, _, br_p = ten_pts
+                            if tl_p[0] > 0.003 and bl_p[0] > 0.003 and tr_p[0] < 0.997 and br_p[0] < 0.997:
+                                wl_s = 0.5 * ((tm_p[0] - tl_p[0]) + (bm_p[0] - bl_p[0]))
+                                wr_s = 0.5 * ((tr_p[0] - tm_p[0]) + (br_p[0] - bm_p[0]))
+                                h_s = 0.5 * ((bl_p[1] - tl_p[1]) + (bm_p[1] - tm_p[1]) + (br_p[1] - tr_p[1]) + (bm_p[1] - tm_p[1])) * 0.5
+                                if 0.25 <= wl_s <= 0.48 and 0.25 <= wr_s <= 0.48 and 0.72 <= h_s <= 0.96:
+                                    spread_half_w_history.append(0.5 * (wl_s + wr_s))
+                                    spread_height_history.append(h_s)
                         pair_results = [(first_p, res_first), (second_p, res_second)]
 
                         for p_item, res in pair_results:
-                            if fixed_canvas is None:
-                                fixed_canvas = (res.image.shape[1], res.image.shape[0])
+                            _maybe_lock_auto_canvas(res.image.shape[1], res.image.shape[0], res.ink_density)
                             sharpness_history.append(res.sharpness_score)
                             ink_history.append(res.ink_density)
 
@@ -670,7 +734,12 @@ class BookEngineHandler:
                     continue
 
                 try:
-                    src_bgr, b_side = _load_split_source(page, binding_direction)
+                    src_bgr, b_side = _load_split_source(
+                        page,
+                        binding_direction,
+                        max_dim=single_max_dim,
+                        spread_max_dim=spread_max_dim,
+                    )
                     cfg = PageProcessConfig(
                         writing_mode=writing_mode,
                         binding_side=b_side,
@@ -688,8 +757,7 @@ class BookEngineHandler:
                         neighbor_six_points=last_good_six_pts,
                     )
 
-                    if fixed_canvas is None:
-                        fixed_canvas = (res.image.shape[1], res.image.shape[0])
+                    _maybe_lock_auto_canvas(res.image.shape[1], res.image.shape[0], res.ink_density)
                     if not res.fallback_used and res.six_points_norm:
                         last_good_six_pts = res.six_points_norm
                     sharpness_history.append(res.sharpness_score)

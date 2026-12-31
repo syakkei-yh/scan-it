@@ -239,7 +239,7 @@ def _read_image_for_browser(path: Path) -> tuple[bytes, str]:
     import cv2
     from engine.image_io import load_image_bgr
 
-    bgr = load_image_bgr(path)
+    bgr = load_image_bgr(path, max_dim=2048)
     ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         raise ValueError(f"Failed to encode preview image: {path}")

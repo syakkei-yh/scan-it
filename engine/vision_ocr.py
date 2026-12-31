@@ -295,6 +295,8 @@ def _match_flat_to_doc_lines(
     for dual-engine fusion.
     """
     matched: list[MatchedDocLine] = []
+    # Preserve any unmatched high-confidence flat_lines dropped by DocRequest (e.g. framed exam lines)
+    matched_flat_ids: set[int] = set()
     for dl in doc_lines:
         best_score = 0.0
         best_fl: Optional[OcrLineItem] = None
@@ -309,6 +311,7 @@ def _match_flat_to_doc_lines(
                     best_score = score
                     best_fl = fl
         if best_fl is not None:
+            matched_flat_ids.add(id(best_fl))
             matched.append(
                 MatchedDocLine(
                     line=OcrLineItem(
@@ -324,6 +327,38 @@ def _match_flat_to_doc_lines(
             )
         else:
             matched.append(MatchedDocLine(line=dl, flat_text=None, flat_confidence=None))
+
+    extras: list[MatchedDocLine] = []
+    for fl in flat_lines:
+        if id(fl) in matched_flat_ids or fl.confidence < 0.45 or not fl.text.strip():
+            continue
+        overlaps_doc = False
+        for dl in doc_lines:
+            _, y_ov, x_ov = _bbox_overlap_score(dl.bbox, fl.bbox)
+            if y_ov >= 0.40 and x_ov >= 0.25:
+                overlaps_doc = True
+                break
+        if not overlaps_doc:
+            extras.append(MatchedDocLine(line=fl, flat_text=fl.text, flat_confidence=fl.confidence))
+
+    if extras:
+        combined = matched + extras
+        # Insert each extra line near its geometric reading-order slot without breaking column order
+        out_list = list(matched)
+        for ex in extras:
+            ey = 0.5 * (ex.line.bbox[1] + ex.line.bbox[3])
+            ex_x = ex.line.bbox[0]
+            insert_idx = len(out_list)
+            for idx_m, ml in enumerate(out_list):
+                my = 0.5 * (ml.line.bbox[1] + ml.line.bbox[3])
+                if my > ey + 6.0:
+                    insert_idx = idx_m
+                    break
+                if abs(my - ey) <= 6.0 and ml.line.bbox[0] > ex_x:
+                    insert_idx = idx_m
+                    break
+            out_list.insert(insert_idx, ex)
+        return out_list
     return matched
 
 
@@ -352,10 +387,24 @@ def recognize_page_vision_detailed(
     and independent text hypotheses.
     """
     h, w = img.shape[:2]
+    min_dim = min(h, w)
+    max_dim = max(h, w)
     if max_height > 0 and h > max_height:
         scale = float(max_height) / float(h)
         ocr_w = max(1, int(round(w * scale)))
         work_img = cv2.resize(img, (ocr_w, max_height), interpolation=cv2.INTER_AREA)
+    elif 0 < min_dim < 1850 and max_dim < 3800:
+        # Upscale smaller trim presets (e.g. shiroku 1500x2220, bunko 1240x1748) so Vision
+        # retains lines seated tightly near ruled exam borders; returned bboxes stay in original (w, h).
+        up_scale = min(1950.0 / float(min_dim), 3800.0 / float(max_dim))
+        if up_scale > 1.04:
+            work_img = cv2.resize(
+                img,
+                (max(1, int(round(w * up_scale))), max(1, int(round(h * up_scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        else:
+            work_img = img
     else:
         work_img = img
 
@@ -371,7 +420,8 @@ def recognize_page_vision_detailed(
         with objc.autorelease_pool():
             data = NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
 
-            # Pass 1: VNRecognizeTextRequest (independent hypothesis + reliable confidence)
+            # Pass 1+2 combined on a SINGLE VNImageRequestHandler so PNG decode & Vision
+            # image pyramids are shared (~30% faster than two sequential handlers).
             req = Vision.VNRecognizeTextRequest.alloc().init()
             req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
             req.setRecognitionLanguages_(list(languages))
@@ -380,8 +430,23 @@ def recognize_page_vision_detailed(
                 req.setMinimumTextHeight_(float(min_text_height))
             except Exception:
                 pass
+
+            dreq = (
+                Vision.VNRecognizeDocumentsRequest.alloc().init()
+                if hasattr(Vision, "VNRecognizeDocumentsRequest")
+                else None
+            )
             handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-            ok, _ = handler.performRequests_error_([req], None)
+            if dreq is not None:
+                ok, _ = handler.performRequests_error_([req, dreq], None)
+                dok = ok
+                if not ok:
+                    ok, _ = handler.performRequests_error_([req], None)
+                    dok = False
+            else:
+                ok, _ = handler.performRequests_error_([req], None)
+                dok = False
+
             if ok and req.results():
                 for obs in req.results():
                     cands = obs.topCandidates_(1)
@@ -403,16 +468,11 @@ def recognize_page_vision_detailed(
                         OcrLineItem(text=text, bbox=(x0, y0, x1, y1), confidence=conf, is_vertical=is_vert)
                     )
 
-            # Pass 2: macOS 26 VNRecognizeDocumentsRequest (structured reading order for BOTH modes)
-            if hasattr(Vision, "VNRecognizeDocumentsRequest"):
-                dreq = Vision.VNRecognizeDocumentsRequest.alloc().init()
-                dhandler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, None)
-                dok, _ = dhandler.performRequests_error_([dreq], None)
-                if dok and dreq.results():
-                    obs0 = dreq.results()[0]
-                    root = obs0.getCRDocumentOutputRegion() if hasattr(obs0, "getCRDocumentOutputRegion") else None
-                    if root is not None:
-                        _walk_cr_lines(root, w, h, doc_lines)
+            if dok and dreq is not None and dreq.results():
+                obs0 = dreq.results()[0]
+                root = obs0.getCRDocumentOutputRegion() if hasattr(obs0, "getCRDocumentOutputRegion") else None
+                if root is not None:
+                    _walk_cr_lines(root, w, h, doc_lines)
     except Exception as exc:
         raise RuntimeError(f"Apple Vision OCR 実行エラー: {exc}") from exc
 

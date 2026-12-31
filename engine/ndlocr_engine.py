@@ -306,6 +306,25 @@ class NDLOCREngine:
             self._rec30 = PARSEQ(model_path=str(r30_path), charlist=self._charlist, device="cpu")
             self._rec50 = PARSEQ(model_path=str(r50_path), charlist=self._charlist, device="cpu")
             self._rec100 = PARSEQ(model_path=str(r100_path), charlist=self._charlist, device="cpu")
+            # Tune PARSeq ONNX Runtime CPU sessions (intra=2 is ~1.65x faster than default intra=1 on M1)
+            try:
+                import onnxruntime as ort
+
+                for rec_obj, mpath in (
+                    (self._rec30, r30_path),
+                    (self._rec50, r50_path),
+                    (self._rec100, r100_path),
+                ):
+                    opts = ort.SessionOptions()
+                    opts.intra_op_num_threads = 2
+                    opts.inter_op_num_threads = 1
+                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    sess = ort.InferenceSession(str(mpath), sess_options=opts, providers=["CPUExecutionProvider"])
+                    rec_obj.session = sess
+                    rec_obj.input_names = [i.name for i in sess.get_inputs()]
+                    rec_obj.output_names = [o.name for o in sess.get_outputs()]
+            except Exception:
+                pass
             self._loaded = True
 
     def _ensure_table_recognizer(self):
@@ -354,12 +373,25 @@ class NDLOCREngine:
         self._ensure_loaded()
         return self.read_crop_with_probs(self._rec100, crop_rgb)
 
+    def read_crops_rec100_parallel(
+        self, crops_rgb: Sequence[np.ndarray], *, max_workers: int = 3
+    ) -> list[tuple[str, list[float]]]:
+        """Read multiple RGB line crops concurrently with PARSeq-100."""
+        self._ensure_loaded()
+        n = len(crops_rgb)
+        if n == 0:
+            return []
+        if n <= 1:
+            return [self.read_crop_with_probs(self._rec100, crops_rgb[0])]
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, n))) as ex:
+            return list(ex.map(lambda c: self.read_crop_with_probs(self._rec100, c), crops_rgb))
+
     def read_crops_cascade(
         self,
         crops_rgb: Sequence[np.ndarray],
         *,
         pred_char_counts: Optional[Sequence[float]] = None,
-        max_workers: int = 4,
+        max_workers: int = 3,
         upgrade_thresh: float = 0.88,
         force_rec100_indices: Optional[set[int]] = None,
     ) -> list[tuple[str, list[float], str]]:

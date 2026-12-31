@@ -256,12 +256,17 @@ def remove_border_fingers(
             if ink_frac > 0.035:
                 continue
 
-        # Wood-desk & thin top-edge sliver anti-false-positive guards
+        # Wood-desk, neutral-paper, & printed-tab anti-false-positive guards
         comp_bool = labels == lbl
         med_l = float(np.median(l_ch[comp_bool]))
         med_s = float(np.median(s_ch[comp_bool]))
         med_a = float(np.median(a_rel[comp_bool]))
         med_b = float(np.median(b_rel[comp_bool]))
+        med_chroma = float(np.median(chroma_rel[comp_bool]))
+
+        # Guard 0: near-achromatic pale cover flaps, folded paper, and shadows
+        if med_s < 28.0 or med_chroma < 13.0:
+            continue
 
         # Guard A: dark high-saturation yellow-brown wood/cardboard desk
         if (
@@ -280,15 +285,25 @@ def remove_border_fingers(
                 if med_b > max(1.0, med_a) * 1.30 or t_depth <= 0.032:
                     continue
 
-        # Guard C: printed thumb-index / chapter-section tabs along left/right fore-edge
-        # (tall crisp rectangular tabs or vivid red/crimson/magenta print ink, unlike human skin
-        # which always carries substantial yellow b_rel >= a_rel * 0.75 and rounded contours)
+        # Guard C: printed pink/red/coral/magenta index tabs, chapter headers & cover edges
+        # Check WHITE-BALANCED LAB (not raw paper-subtracted b_rel) so yellowed bunko paper
+        # never penalizes genuine warm human skin while still rejecting pink/magenta print ink.
+        wb_lab_comp = cv2.cvtColor(wb_bgr, cv2.COLOR_BGR2LAB).astype(np.float32) if "wb_lab_comp" not in locals() else wb_lab_comp
+        wb_med_a = float(np.median(wb_lab_comp[:, :, 1][comp_bool])) - 128.0
+        wb_med_b = float(np.median(wb_lab_comp[:, :, 2][comp_bool])) - 128.0
+        if wb_med_a >= 8.0 and wb_med_b < max(6.0, wb_med_a * 0.48):
+            continue
         lr_touches = [t[2] for t in touched if t[0] in ("L", "R")]
         if lr_touches:
             lr_depth = min(lr_touches)
-            if rect_ratio >= 0.76 and bh >= bw * 1.8 and lr_depth <= 0.12:
-                continue
-            if med_a >= 20.0 and med_b < med_a * 0.75:
+            is_tall_print_tab = (
+                lr_depth <= 0.12
+                and (
+                    (rect_ratio >= 0.82 and bh >= bw * 2.0)
+                    or (med_l >= paper_l * 0.62 and rect_ratio >= 0.76 and bh >= bw * 1.65)
+                )
+            )
+            if is_tall_print_tab:
                 continue
 
         valid_cores.append(comp)
@@ -354,6 +369,10 @@ def remove_border_fingers(
         s_seed = np.unique(s_labels[with_nail > 0])
         s_seed = s_seed[s_seed > 0]
         expanded = np.isin(s_labels, s_seed).astype(np.uint8) * 255
+        # Bound nail/shadow expansion so tiny border artifacts cannot balloon into nearby text
+        core_area = max(1, int(np.count_nonzero(core)))
+        if int(np.count_nonzero(expanded)) > int(core_area * 3.2):
+            expanded = filled
 
         # 4.4 Hard text-ink barrier (never subtract from raw skin core itself)
         safety_expanded = cv2.dilate(expanded, k_safety)

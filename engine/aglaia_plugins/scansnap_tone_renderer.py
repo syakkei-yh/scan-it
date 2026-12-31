@@ -69,6 +69,14 @@ _FADE_F = np.clip((255.0 - _L_IDX) / 42.0, 0.0, 1.0)
 _FADE_F[252:] = 0.0
 _BG_FADE_U8_LUT: np.ndarray = np.round(_FADE_F * 255.0).astype(np.uint8)
 _BG_OFFSET_U8_LUT: np.ndarray = np.round(128.0 * (1.0 - _FADE_F)).astype(np.uint8)
+_INV_FADE_OFFSET_LUT: np.ndarray = np.round(128.0 * (1.0 - np.arange(256, dtype=np.float32) / 255.0)).astype(np.uint8)
+
+# Precomputed 64 KB 2D LUT mapping uint8 (a_ch, b_ch) -> chroma preservation weight [0..255]
+# Eliminates 4 full-image float32 allocations (da, db, hypot, color_keep) on every color page!
+_A_GRID, _B_GRID = np.meshgrid(np.arange(256, dtype=np.float32) - 128.0, np.arange(256, dtype=np.float32) - 128.0, indexing="ij")
+_CHROMA_KEEP_2D_LUT: np.ndarray = np.clip(
+    np.round(np.clip((np.hypot(_A_GRID, _B_GRID) - 12.0) / 14.0, 0.0, 1.0) * 255.0), 0.0, 255.0
+).astype(np.uint8)
 
 
 def _build_l_lut(white_clip: float, black_clip: float, ink_gamma: float) -> np.ndarray:
@@ -127,20 +135,25 @@ def _estimate_surface_and_preview(
     else:
         ink_p15 = 0.0
 
-    # Build cleaned 480px preview for fast color classification
+    # Build cleaned 480px preview for fast color classification, preserving colored ink/markers
+    # even when LAB division lifts bright red/blue/yellow strokes close to the white floor.
     l_out_small = cv2.LUT(l_norm_small, l_lut)
-    bg_fade = np.clip((255.0 - l_out_small.astype(np.float32)) * (1.0 / 42.0), 0.0, 1.0)
-    lab_small[:, :, 0] = l_out_small
-    lab_small[:, :, 1] = np.clip(
-        np.round(128.0 + (lab_small[:, :, 1].astype(np.float32) - 128.0 - a_bias * 0.95) * bg_fade),
-        0.0,
-        255.0,
-    ).astype(np.uint8)
-    lab_small[:, :, 2] = np.clip(
-        np.round(128.0 + (lab_small[:, :, 2].astype(np.float32) - 128.0 - b_bias * 0.95) * bg_fade),
-        0.0,
-        255.0,
-    ).astype(np.uint8)
+    a_corr_small = np.clip(lab_small[:, :, 1].astype(np.float32) - 128.0 - a_bias * 0.95, -128.0, 127.0)
+    b_corr_small = np.clip(lab_small[:, :, 2].astype(np.float32) - 128.0 - b_bias * 0.95, -128.0, 127.0)
+    chroma_small = np.hypot(a_corr_small, b_corr_small)
+    # 0.0 for neutral paper -> 1.0 for saturated colored ink/highlighter (chroma >= 26)
+    color_keep_small = np.clip((chroma_small - 12.0) / 14.0, 0.0, 1.0)
+    l_orig_small = lab_small[:, :, 0].astype(np.float32)
+    # Prevent high-L colored strokes (red/orange/blue/green under shadow division) from blowing out to 255
+    l_safe_small = np.minimum(l_out_small.astype(np.float32), np.minimum(l_orig_small * 1.15, 232.0))
+    l_final_small = np.round(l_out_small.astype(np.float32) * (1.0 - color_keep_small) + l_safe_small * color_keep_small).astype(np.uint8)
+    bg_fade = np.maximum(
+        np.clip((255.0 - l_final_small.astype(np.float32)) * (1.0 / 42.0), 0.0, 1.0),
+        color_keep_small,
+    )
+    lab_small[:, :, 0] = l_final_small
+    lab_small[:, :, 1] = np.clip(np.round(128.0 + a_corr_small * bg_fade), 0.0, 255.0).astype(np.uint8)
+    lab_small[:, :, 2] = np.clip(np.round(128.0 + b_corr_small * bg_fade), 0.0, 255.0).astype(np.uint8)
     clean_small_bgr = cv2.cvtColor(lab_small, cv2.COLOR_LAB2BGR)
     return bg_small_u8, a_bias, b_bias, clean_small_bgr, ink_p15
 
@@ -152,7 +165,8 @@ def _apply_color_flatten_fast(
     b_bias: float,
     l_lut: np.ndarray,
 ) -> np.ndarray:
-    """Fast SIMD/LUT full-resolution LAB illumination flattening & chroma neutralization."""
+    """Fast SIMD/LUT full-resolution LAB illumination flattening & chroma neutralization
+    with chromatic-ink/highlighter blowout protection and deep-shadow stroke preservation."""
     h, w = bgr.shape[:2]
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     bg_full_u8 = cv2.resize(bg_small_u8, (w, h), interpolation=cv2.INTER_LINEAR)
@@ -169,10 +183,37 @@ def _apply_color_flatten_fast(
     l_norm_u8 = cv2.divide(l_ch, bg_full_u8, scale=255.0)
     l_out = cv2.LUT(l_norm_u8, l_lut)
 
-    # Pure SIMD uint8 chroma fade: c_faded = c * (fade/255) + 128*(1 - fade/255)
-    # Automatically maps l_out == 255 -> (255, 128, 128) -> exact BGR (255, 255, 255)
+    # Protect colored ink/highlighters via 64KB 2D uint8 LUT + sparse masking (zero full-res float32!)
+    keep_u8 = _CHROMA_KEEP_2D_LUT[a_ch, b_ch]
+    c_mask = keep_u8 > 0
+    has_color = bool(np.any(c_mask))
+
+    if has_color:
+        ck_m = keep_u8[c_mask].astype(np.float32) * (1.0 / 255.0)
+        l_out_m = l_out[c_mask].astype(np.float32)
+        l_norm_m = l_norm_u8[c_mask].astype(np.float32)
+        bg_m = bg_full_u8[c_mask].astype(np.float32)
+        l_safe = np.minimum(l_out_m, np.minimum(l_norm_m * 0.96, 234.0))
+        # Pull down overly bright normalized colored ink inside deep cast shadows (bg < 170)
+        deep_shadow = np.clip((170.0 - bg_m) / 65.0, 0.0, 1.0)
+        l_safe = np.minimum(l_safe, l_safe - deep_shadow * ck_m * 24.0)
+        l_out_f = l_out_m * (1.0 - ck_m) + np.clip(l_safe, 0.0, 255.0) * ck_m
+        l_out[c_mask] = np.clip(np.round(l_out_f), 0.0, 255.0).astype(np.uint8)
+
+    # Gentle deep-shadow ink deepening for dark achromatic text strokes near the gutter
+    shadow_ink = (bg_full_u8 < 170) & (l_norm_u8 < 205) & (keep_u8 < 64)
+    if np.any(shadow_ink):
+        sh_f = np.clip((170.0 - bg_full_u8[shadow_ink].astype(np.float32)) / 80.0, 0.0, 1.0)
+        boost = (205.0 - l_norm_u8[shadow_ink].astype(np.float32)) * 0.22 * sh_f
+        l_out[shadow_ink] = np.clip(np.round(l_out[shadow_ink].astype(np.float32) - boost), 0.0, 255.0).astype(np.uint8)
+
+    # Pure SIMD uint8 chroma fade, overridden to keep chroma=1.0 on saturated ink/markers
     fade_u8 = cv2.LUT(l_out, _BG_FADE_U8_LUT)
-    offset_u8 = cv2.LUT(l_out, _BG_OFFSET_U8_LUT)
+    if has_color:
+        fade_u8 = np.maximum(fade_u8, keep_u8)
+        offset_u8 = _INV_FADE_OFFSET_LUT[fade_u8]
+    else:
+        offset_u8 = cv2.LUT(l_out, _BG_OFFSET_U8_LUT)
     a_corr = cv2.add(cv2.multiply(a_ch, fade_u8, scale=1.0 / 255.0), offset_u8)
     b_corr = cv2.add(cv2.multiply(b_ch, fade_u8, scale=1.0 / 255.0), offset_u8)
 

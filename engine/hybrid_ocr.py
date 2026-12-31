@@ -14,6 +14,7 @@ Modes:
 from __future__ import annotations
 
 import difflib
+import re
 from typing import Optional
 
 import cv2
@@ -135,9 +136,55 @@ def _has_mismatched_bracket_closing(full_text: str, pos: int, old_ch: str, new_c
     return False
 
 
+_LEGAL_PARTY_X_RE = re.compile(r"[✕×](?=(?:社|銀行|株式会社|有限会社|商事|工業|食品|病院|大学|法人))")
+
+
+def _normalize_parseq_commas(doc_text: str, parseq_text: str) -> str:
+    """Normalize Japanese-context ASCII commas from PARSeq to match doc_text's comma style
+    so punctuation differences never merge with adjacent kanji edits (e.g. '。読' vs ',譲')."""
+    if "," not in parseq_text:
+        return parseq_text
+    comma_style = "，" if doc_text.count("，") > doc_text.count("、") else "、"
+    chars = list(parseq_text)
+    n = len(chars)
+    for i, ch in enumerate(chars):
+        if ch != ",":
+            continue
+        prev_ch = chars[i - 1] if i > 0 else ""
+        next_ch = chars[i + 1] if i + 1 < n else ""
+        if _is_cjk(prev_ch) or _is_cjk(next_ch) or prev_ch in _CLOSE_BRACKETS or next_ch in _OPEN_BRACKETS:
+            chars[i] = comma_style
+    return "".join(chars)
+
+
+def _is_safe_party_symbol_fix(doc_text: str, i1: int, i2: int, old_s: str, new_s: str) -> bool:
+    """Allow well-known Japanese legal/exam party-label confusions (e.g. アロ->アC, 株主日->株主B, ✕社->X社)."""
+    if len(old_s) != 1 or len(new_s) != 1:
+        return False
+    prev_ch = doc_text[i1 - 1] if i1 > 0 else ""
+    next_ch = doc_text[i2] if i2 < len(doc_text) else ""
+    if old_s in ("✕", "×") and new_s in ("X", "x") and next_ch in ("社", "銀", "株", "商", "法", "ら"):
+        return True
+    if old_s in ("ロ", "口") and new_s in ("C", "D"):
+        if prev_ch in ("ア", "イ", "ウ", "エ", "オ", "締", "役", "、", "，", "・") or next_ch in ("は", "の", "が", "に", "を", "と", "ら", "社", "、", "。"):
+            return True
+    if old_s == "日" and new_s == "B":
+        if prev_ch in ("主", "ア", "イ", "ウ", "エ", "、", "，") or next_ch in ("に", "は", "の", "が", "を", "と", "ら", "生", "社"):
+            return True
+    return False
+
+
+def _postprocess_fused_text(text: str) -> str:
+    if not text:
+        return text
+    return _LEGAL_PARTY_X_RE.sub("X", text)
+
+
 def _violates_cjk_ascii_guard(doc_text: str, i1: int, i2: int, old_s: str, new_s: str) -> bool:
     """Block replacing a CJK char surrounded by Japanese text with an isolated ASCII letter/digit
-    (prevents errors like '心証'->'6証' or '平成'->'F成')."""
+    (prevents errors like '心証'->'6証' or '平成'->'F成'), while allowing verified legal party symbols."""
+    if _is_safe_party_symbol_fix(doc_text, i1, i2, old_s, new_s):
+        return False
     if len(old_s) == 1 and len(new_s) == 1 and _is_kanji_or_kana(old_s) and new_s.isascii() and new_s.isalnum():
         prev_ch = doc_text[i1 - 1] if i1 > 0 else ""
         next_ch = doc_text[i2] if i2 < len(doc_text) else ""
@@ -196,22 +243,37 @@ def _fuse_line_3way(
     if not doc_text:
         return doc_text, 0
     if not parseq_text or doc_text == parseq_text:
-        return doc_text, 0
+        return _postprocess_fused_text(doc_text), 0
     # Protect English / ASCII lines where Apple Vision excels
     if _is_mostly_ascii(doc_text):
         return doc_text, 0
 
-    sm = difflib.SequenceMatcher(None, doc_text, parseq_text)
+    # Pre-normalize Japanese-context ASCII commas so '。読' vs ',譲' aligns cleanly as 2 single-char ops
+    parseq_norm = _normalize_parseq_commas(doc_text, parseq_text)
+    if doc_text == parseq_norm:
+        return _postprocess_fused_text(doc_text), 0
+
+    sm = difflib.SequenceMatcher(None, doc_text, parseq_norm)
     out: list[str] = []
     changes = 0
 
+    # Expand equal-length multi-char replace opcodes (e.g. '。読' vs '、譲') into single-char ops
+    # so punctuation probability never masks a high-confidence adjacent kanji fix.
+    expanded_ops: list[tuple[str, int, int, int, int]] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace" and (i2 - i1) == (j2 - j1) and (i2 - i1) > 1:
+            for k in range(i2 - i1):
+                expanded_ops.append(("replace", i1 + k, i1 + k + 1, j1 + k, j1 + k + 1))
+        else:
+            expanded_ops.append((tag, i1, i2, j1, j2))
+
+    for tag, i1, i2, j1, j2 in expanded_ops:
         if tag == "equal":
             out.append(doc_text[i1:i2])
             continue
 
         old_s = doc_text[i1:i2]
-        new_s = parseq_text[j1:j2]
+        new_s = parseq_norm[j1:j2]
         span_probs = parseq_probs[j1:j2] if j2 > j1 else []
         min_p = min(span_probs) if span_probs else 0.0
 
@@ -222,6 +284,23 @@ def _fuse_line_3way(
                 changes += 1
             else:
                 out.append(old_s)
+            continue
+
+        # Allow mid-sentence Vision '。'/'：' -> PARSeq '、'/'，' when surrounded by Japanese text & high confidence
+        if (
+            tag == "replace"
+            and len(old_s) == 1
+            and len(new_s) == 1
+            and old_s in ("。", "：")
+            and new_s in ("、", "，")
+            and i1 > 0
+            and i2 < len(doc_text)
+            and _is_cjk(doc_text[i1 - 1])
+            and _is_cjk(doc_text[i2])
+            and min_p >= 0.78
+        ):
+            out.append(new_s)
+            changes += 1
             continue
 
         # Protect Japanese punctuation/curly quotes from being downgraded to ASCII punctuation/symbols
@@ -308,16 +387,29 @@ def _fuse_line_3way(
             changes += 1
             continue
 
-        # Rule 2: High-confidence PARSeq override
+        # Rule 2: High-confidence PARSeq override (with lower threshold when Vision DocReq & TextReq disagree)
         # When BOTH Vision DocReq and TextReq agree with high confidence (>= 0.90), demand
         # ultra-high PARSeq confidence (>= 0.97) to prevent spurious kanji flips (e.g. 大->人, 問->間).
+        vision_self_disagree = (
+            flat_text is not None
+            and doc_text != flat_text
+            and old_s
+            and old_s not in flat_text
+        )
         both_vision_agree_high = (
             flat_text is not None
             and doc_text[i1:i2] in flat_text
             and not _flat_agrees_with_span(doc_text, flat_text, i1, i2, new_s)
             and (flat_conf is not None and flat_conf >= 0.90)
         )
-        replace_thresh = 0.97 if both_vision_agree_high else 0.88
+        if _is_safe_party_symbol_fix(doc_text, i1, i2, old_s, new_s):
+            replace_thresh = 0.58
+        elif vision_self_disagree:
+            replace_thresh = 0.65
+        elif both_vision_agree_high:
+            replace_thresh = 0.97
+        else:
+            replace_thresh = 0.88
 
         if tag == "replace":
             if min_p >= replace_thresh:
@@ -326,10 +418,10 @@ def _fuse_line_3way(
             else:
                 out.append(old_s)
         elif tag == "insert":
-            # Recover characters dropped by Apple Vision (e.g. 'た', '令', '御', '欠', '犯', '「')
+            # Recover characters dropped by Apple Vision (e.g. 'た', '令', '御', '欠', '犯', '「', '懈')
             if new_s.strip() == "":
                 out.append(old_s)
-            elif len(new_s) <= 3 and min_p >= 0.90:
+            elif len(new_s) <= 3 and (min_p >= 0.90 or (vision_self_disagree and min_p >= 0.65)):
                 out.append(new_s)
                 changes += 1
             else:
@@ -345,7 +437,7 @@ def _fuse_line_3way(
         else:
             out.append(old_s)
 
-    return "".join(out), changes
+    return _postprocess_fused_text("".join(out)), changes
 
 
 def _fuse_vertical_low_conf_line(
@@ -365,7 +457,17 @@ def _fuse_vertical_low_conf_line(
 
     sm = difflib.SequenceMatcher(None, ndl_text, vis_text)
     out: list[str] = []
+    # Expand equal-length multi-char replace opcodes (e.g. '。読' vs '、譲') into single-char ops
+    # so punctuation probability never masks a high-confidence adjacent kanji fix.
+    expanded_ops: list[tuple[str, int, int, int, int]] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace" and (i2 - i1) == (j2 - j1) and (i2 - i1) > 1:
+            for k in range(i2 - i1):
+                expanded_ops.append(("replace", i1 + k, i1 + k + 1, j1 + k, j1 + k + 1))
+        else:
+            expanded_ops.append((tag, i1, i2, j1, j2))
+
+    for tag, i1, i2, j1, j2 in expanded_ops:
         if tag == "equal":
             out.append(ndl_text[i1:i2])
             continue
@@ -403,9 +505,20 @@ def _recognize_best_horizontal(
     enable_tables: bool,
     normalize_variants: bool,
 ) -> OcrPageResult:
-    vis = recognize_page_vision_detailed(img, writing_mode="horizontal")
+    from concurrent.futures import ThreadPoolExecutor
+
     rgb = _to_rgb(img)
     eng = get_ndlocr_engine()
+
+    # Overlap DEIMv2 layout (CPU) with Apple Vision combined dual-request (ANE/GPU)
+    deim_future = None
+    deim_ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        deim_future = deim_ex.submit(eng.detect_layout, rgb)
+        vis = recognize_page_vision_detailed(img, writing_mode="horizontal")
+    except Exception:
+        deim_ex.shutdown(wait=False)
+        raise
 
     # Use structured DocRequest lines (2-col reading order intact); fallback to sorted flat lines
     if vis.matched_doc_lines:
@@ -416,19 +529,51 @@ def _recognize_best_horizontal(
         sorted_flat = _sort_lines_reading_order(vis.flat_lines, "horizontal")
         base_entries = [MatchedDocLine(line=ln, flat_text=ln.text, flat_confidence=ln.confidence) for ln in sorted_flat]
 
-    # Step 1: Parallel PARSeq cascade across all Vision line crops
+    # Step 1: Parallel PARSeq cascade — skip pure-ASCII lines where Vision DocReq & TextReq
+    # already agree with high confidence (>= 0.85), preserving exact 3-way fusion behavior.
     crops = [_crop_horizontal_line(rgb, m.line.bbox) for m in base_entries]
-    # Upgrade lines that are ASCII-free & non-empty via cascade
-    cascade_res = eng.read_crops_cascade(crops, max_workers=4, upgrade_thresh=0.88)
+    need_parseq_indices: list[int] = []
+    for idx, m in enumerate(base_entries):
+        doc_t = m.line.text.strip()
+        flat_t = m.flat_text.strip() if m.flat_text else ""
+        skip_ascii = (
+            _is_mostly_ascii(doc_t)
+            and bool(flat_t)
+            and doc_t == flat_t
+            and m.flat_confidence >= 0.85
+        )
+        if not skip_ascii:
+            need_parseq_indices.append(idx)
 
-    # Step 2: Re-read any disagreeing lines that used r30/r50 with the highest-capacity rec100
+    cascade_res: list[tuple[str, list[float], str]] = [("", [], "skip") for _ in base_entries]
+    if need_parseq_indices:
+        sub_res = eng.read_crops_cascade(
+            [crops[i] for i in need_parseq_indices], max_workers=3, upgrade_thresh=0.88
+        )
+        for i, r in zip(need_parseq_indices, sub_res):
+            cascade_res[i] = r
+
+    # Step 2: Parallel rec100 re-reads ONLY for non-trivial disagreements (ignore whitespace/comma
+    # diffs & high-confidence short r30 reads where 499-epoch PARSeq-30 excels).
     upgrade_indices: list[int] = []
-    for idx, (m, (p_txt, _probs, tag)) in enumerate(zip(base_entries, cascade_res)):
-        if tag != "r100" and m.line.text.strip() != p_txt and not _is_mostly_ascii(m.line.text):
-            upgrade_indices.append(idx)
+    for idx in need_parseq_indices:
+        m = base_entries[idx]
+        p_txt, p_probs, tag = cascade_res[idx]
+        if tag in ("r100", "skip") or not p_txt:
+            continue
+        doc_t = m.line.text.strip()
+        if _is_mostly_ascii(doc_t):
+            continue
+        norm_p = _normalize_parseq_commas(doc_t, p_txt)
+        if "".join(doc_t.split()) == "".join(norm_p.split()) or _is_trivial_punct_diff(doc_t, norm_p):
+            continue
+        if tag == "r30" and len(p_txt) <= 20 and p_probs and min(p_probs) >= 0.92:
+            continue
+        upgrade_indices.append(idx)
+
     if upgrade_indices:
-        for idx in upgrade_indices:
-            p_txt100, probs100 = eng.read_crop_rec100(crops[idx])
+        upg_res = eng.read_crops_rec100_parallel([crops[i] for i in upgrade_indices], max_workers=3)
+        for idx, (p_txt100, probs100) in zip(upgrade_indices, upg_res):
             if p_txt100:
                 cascade_res[idx] = (p_txt100, probs100, "r100")
 
@@ -456,17 +601,136 @@ def _recognize_best_horizontal(
             )
         )
 
-    # Step 4: Detect table regions via DEIMv2 and run TableCenterNet with FUSED high-accuracy text
+    # Step 4: Collect overlapped DEIMv2 layout result to recover missed horizontal lines & tables.
+    page_xml = ""
+    table_regions: list = []
+    deim_lines: list[dict] = []
+    try:
+        if deim_future is not None:
+            page_xml, deim_lines, table_regions = deim_future.result()
+    except Exception as exc:
+        print(f"[HybridOCR] DEIMv2 layout skipped: {exc}", flush=True)
+    finally:
+        deim_ex.shutdown(wait=False)
+
+    if deim_lines:
+        recovered_items: list[OcrLineItem] = []
+        for dl in deim_lines:
+            if dl.get("is_vertical"):
+                continue
+            dx0, dy0, dx1, dy1 = dl["bbox"]
+            dh = max(1.0, dy1 - dy0)
+            dw = max(1.0, dx1 - dx0)
+            if dw < 12.0 or dh < 8.0:
+                continue
+            covered = False
+            for fl_item in fused_lines:
+                vx0, vy0, vx1, vy1 = fl_item.bbox
+                ih = max(0.0, min(dy1, vy1) - max(dy0, vy0))
+                iw = max(0.0, min(dx1, vx1) - max(dx0, vx0))
+                if (
+                    ih / max(1.0, min(dh, vy1 - vy0)) >= 0.45
+                    and iw / max(1.0, min(dw, vx1 - vx0)) >= 0.25
+                ):
+                    covered = True
+                    break
+            if covered:
+                continue
+            crop_r = _crop_horizontal_line(rgb, (dx0, dy0, dx1, dy1))
+            p_txt_r, probs_r = eng.read_crop_rec100(crop_r)
+            p_txt_r = p_txt_r.strip()
+            if not p_txt_r:
+                continue
+            mean_pr = float(np.mean(probs_r)) if probs_r else float(dl.get("conf", 0.5))
+            if mean_pr < 0.45:
+                continue
+            # Cross-check recovered crop with single-line Vision OCR for accurate Japanese/punctuation
+            vis_line_txt = ""
+            vis_line_conf = 0.0
+            try:
+                import objc
+                import Vision
+                from Foundation import NSData
+
+                ok_enc, enc_buf = cv2.imencode(".png", cv2.cvtColor(crop_r, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                if ok_enc:
+                    raw_b = enc_buf.tobytes()
+                    with objc.autorelease_pool():
+                        ns_data = NSData.dataWithBytes_length_(raw_b, len(raw_b))
+                        vreq = Vision.VNRecognizeTextRequest.alloc().init()
+                        vreq.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+                        vreq.setRecognitionLanguages_(["ja-JP", "en-US"])
+                        vreq.setUsesLanguageCorrection_(True)
+                        vh = Vision.VNImageRequestHandler.alloc().initWithData_options_(ns_data, None)
+                        ok_v, _ = vh.performRequests_error_([vreq], None)
+                        if ok_v and vreq.results():
+                            # Join left-to-right if Vision split the crop into segments
+                            segs = []
+                            confs = []
+                            for obs in vreq.results():
+                                cands = obs.topCandidates_(1)
+                                if cands:
+                                    segs.append((float(obs.boundingBox().origin.x), str(cands[0].string() or "").strip()))
+                                    confs.append(float(cands[0].confidence()))
+                            if segs:
+                                segs.sort(key=lambda t: t[0])
+                                vis_line_txt = "".join(s for _, s in segs if s)
+                                vis_line_conf = float(np.mean(confs)) if confs else 0.0
+            except Exception:
+                pass
+
+            if vis_line_txt and not _is_mostly_ascii(vis_line_txt):
+                rec_text, _ = _fuse_line_3way(
+                    doc_text=vis_line_txt,
+                    flat_text=vis_line_txt,
+                    flat_conf=vis_line_conf,
+                    parseq_text=p_txt_r,
+                    parseq_probs=probs_r,
+                )
+                rec_conf = max(mean_pr, vis_line_conf)
+            elif vis_line_txt and _is_mostly_ascii(vis_line_txt):
+                rec_text = vis_line_txt
+                rec_conf = max(mean_pr, vis_line_conf)
+            else:
+                rec_text = _postprocess_fused_text(_normalize_parseq_commas("、", p_txt_r))
+                rec_conf = mean_pr
+
+            if normalize_variants:
+                rec_text = normalize_variant_kanji(rec_text)
+            recovered_items.append(
+                OcrLineItem(
+                    text=rec_text,
+                    bbox=(float(dx0), float(dy0), float(dx1), float(dy1)),
+                    confidence=round(float(rec_conf), 4),
+                    is_vertical=False,
+                    block_id=int(dl.get("block_id", -1)),
+                )
+            )
+
+        # Insert each recovered line at its Y-position without scrambling multi-column Vision reading order
+        for rec_item in recovered_items:
+            ry = 0.5 * (rec_item.bbox[1] + rec_item.bbox[3])
+            rx = rec_item.bbox[0]
+            ins_idx = len(fused_lines)
+            for idx_f, fl_item in enumerate(fused_lines):
+                fy = 0.5 * (fl_item.bbox[1] + fl_item.bbox[3])
+                if fy > ry + 6.0:
+                    ins_idx = idx_f
+                    break
+                if abs(fy - ry) <= 6.0 and fl_item.bbox[0] > rx:
+                    ins_idx = idx_f
+                    break
+            fused_lines.insert(ins_idx, rec_item)
+
+    # Step 5: Run TableCenterNet on the already-detected table regions with FUSED high-accuracy text
     tables: list[OcrTableItem] = []
-    if enable_tables and fused_lines:
+    if enable_tables and fused_lines and table_regions and page_xml:
         try:
-            page_xml, _deim_lines, table_regions = eng.detect_layout(rgb)
-            if table_regions:
-                tables = eng.extract_tables(rgb, page_xml, fused_lines)
-                if normalize_variants:
-                    for tb in tables:
-                        tb.markdown = normalize_variant_kanji(tb.markdown)
-                        tb.html = normalize_variant_kanji(tb.html)
+            tables = eng.extract_tables(rgb, page_xml, fused_lines)
+            if normalize_variants:
+                for tb in tables:
+                    tb.markdown = normalize_variant_kanji(tb.markdown)
+                    tb.html = normalize_variant_kanji(tb.html)
         except Exception as exc:
             print(f"[HybridOCR] Table extraction skipped: {exc}", flush=True)
 

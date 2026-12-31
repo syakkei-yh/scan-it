@@ -38,7 +38,6 @@ hiddenimports = [
     "parseq",
     "tablecenternet",
     "tcy_wrapper",
-    "pillow_heif",
     "psutil",
     "objc",
     "Foundation",
@@ -49,7 +48,7 @@ hiddenimports = [
 for pkg in ("reading_order", "optional_features"):
     hiddenimports += collect_submodules(pkg)
 
-for pkg in ("onnxruntime", "pikepdf", "pillow_heif", "lxml"):
+for pkg in ("onnxruntime", "pikepdf", "lxml"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
@@ -72,9 +71,21 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "scipy", "PySide6", "PyQt6", "jax", "jaxlib", "transformers", "mlx"],
+    excludes=[
+        "tkinter", "matplotlib", "scipy", "PySide6", "PyQt6", "jax", "jaxlib",
+        "transformers", "mlx",
+        # macOS decodes HEIC natively via Quartz; drop unused heavy packages (~35 MB saved)
+        "pillow_heif", "pypdfium2", "pypdfium2_raw", "reportlab", "pypdf", "hf_xet",
+        "onnxruntime.transformers", "onnxruntime.quantization", "onnxruntime.tools", "onnxruntime.datasets",
+        "pytest", "unittest", "IPython",
+    ],
     noarchive=False,
 )
+
+# Prune non-runtime onnxruntime subpackages collected as data/binaries by collect_all
+_ORT_DROP_PARTS = ("onnxruntime/transformers/", "onnxruntime/quantization/", "onnxruntime/tools/", "onnxruntime/datasets/")
+a.datas = [entry for entry in a.datas if not any(p in entry[0].replace("\\", "/") for p in _ORT_DROP_PARTS)]
+a.binaries = [entry for entry in a.binaries if not any(p in entry[0].replace("\\", "/") for p in _ORT_DROP_PARTS)]
 pyz = PYZ(a.pure)
 
 exe = EXE(

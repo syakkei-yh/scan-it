@@ -515,6 +515,7 @@ def _solve_direct_6pt_horizontal(
     src_w: int,
     src_h: int,
     binding_side: str = "auto",
+    lock_x_bounds: bool = False,
 ) -> tuple[np.ndarray, Optional[tuple[float, ...]], bool]:
     """Direct source-space C¹ two-sided shoulder solver for horizontal book pages.
 
@@ -574,7 +575,7 @@ def _solve_direct_6pt_horizontal(
 
     xTL_t, xTR_t, xBL_t, xBR_t = xTL, xTR, xBL, xBR
     tightened = False
-    if len(left_pts) >= 5 and len(right_pts) >= 5:
+    if (not lock_x_bounds) and len(left_pts) >= 5 and len(right_pts) >= 5:
         def _fit_env(pts: list[tuple[float, float]], side: str) -> tuple[float, float]:
             vs = np.array([p[0] for p in pts], dtype=np.float64)
             xs_e = np.array([p[1] for p in pts], dtype=np.float64)
@@ -631,58 +632,72 @@ def _solve_direct_6pt_horizontal(
 
     # Sparse-half stabilization: on pages with an empty top or bottom half (chapter endings,
     # title pages), add a gentle ridge ONLY to the unconstrained half's curvature parameters so
-    # they stay bounded near zero instead of extrapolating wildly. Never couple top and bottom
-    # with equal signs (in overhead book photos, top arches up while bottom arches down due to
-    # perspective foreshortening, so hTL and hBL naturally have opposite signs).
+    # they stay bounded near zero instead of extrapolating wildly.
     top_n = sum(1 for _, _, v_a in line_src if v_a < 0.45)
     bot_n = sum(1 for _, _, v_a in line_src if v_a > 0.55)
     sparse_top = top_n < 2
     sparse_bot = bot_n < 2
 
-    def _eval_s_pair(sT: float, sB: float) -> tuple[float, np.ndarray]:
-        rows_A: list[np.ndarray] = []
-        rows_y: list[np.ndarray] = []
-        rows_bw: list[np.ndarray] = []
-        for (u_s, sy, v_a), bw in zip(line_src, line_bw):
-            pTL, pTR = _phi_lr(u_s, sT)
-            pBL, pBR = _phi_lr(u_s, sB)
-            Ak = np.column_stack([(1.0 - v_a) * pTL, (1.0 - v_a) * pTR, v_a * pBL, v_a * pBR])
-            ew = bw * np.where((u_s < 0.22) | (u_s > 0.78), 2.0, 1.0)
-            w_norm = ew / max(1e-9, float(np.sum(ew)))
-            Ak = Ak - np.sum(Ak * w_norm[:, None], axis=0, keepdims=True)
-            ym = float(np.sum(sy * w_norm))
-            rows_A.append(Ak)
-            rows_y.append(sy - ym)
-            rows_bw.append(ew)
-        A = np.vstack(rows_A)
-        y = np.concatenate(rows_y)
-        bw_arr = np.concatenate(rows_bw)
-        n_pts = float(len(y))
-        r_diag = np.full(4, 1e-6 * n_pts, dtype=np.float64)
-        if sparse_top and not sparse_bot:
-            r_diag[0] = r_diag[1] = 0.008 * n_pts
-        elif sparse_bot and not sparse_top:
-            r_diag[2] = r_diag[3] = 0.008 * n_pts
-        R = np.diag(r_diag)
-        wt = bw_arr.copy()
+    # Pre-concatenate all line samples into contiguous 1D arrays ONCE so each (sT, sB)
+    # evaluation runs purely vectorized via np.bincount with zero Python line loops / vstack!
+    n_lines = len(line_src)
+    u_parts, sy_parts, va_parts, bw_parts, ew_parts, id_parts, sy_demeaned = [], [], [], [], [], [], []
+    for li, ((u_s, sy, v_a), bw) in enumerate(zip(line_src, line_bw)):
+        ew = bw * np.where((u_s < 0.22) | (u_s > 0.78), 2.0, 1.0)
+        w_norm = ew / max(1e-9, float(np.sum(ew)))
+        ym = float(np.sum(sy * w_norm))
+        u_parts.append(u_s)
+        sy_parts.append(sy)
+        va_parts.append(np.full(len(u_s), v_a, dtype=np.float64))
+        bw_parts.append(np.full(len(u_s), bw, dtype=np.float64))
+        ew_parts.append(ew)
+        id_parts.append(np.full(len(u_s), li, dtype=np.int32))
+        sy_demeaned.append(sy - ym)
+
+    u_all = np.concatenate(u_parts)
+    va_all = np.concatenate(va_parts)
+    one_m_va = 1.0 - va_all
+    ew_all = np.concatenate(ew_parts)
+    line_ids = np.concatenate(id_parts)
+    y_all = np.concatenate(sy_demeaned)
+    line_ew_sum = np.maximum(1e-9, np.bincount(line_ids, weights=ew_all, minlength=n_lines))
+    w_norm_all = ew_all / line_ew_sum[line_ids]
+    n_pts = float(len(y_all))
+    r_diag = np.full(4, 1e-6 * n_pts, dtype=np.float64)
+    if sparse_top and not sparse_bot:
+        r_diag[0] = r_diag[1] = 0.008 * n_pts
+    elif sparse_bot and not sparse_top:
+        r_diag[2] = r_diag[3] = 0.008 * n_pts
+    R = np.diag(r_diag)
+
+    def _eval_s_pair(sT: float, sB: float, n_iters: int = 3) -> tuple[float, np.ndarray]:
+        pTL, pTR = _phi_lr(u_all, sT)
+        pBL, pBR = _phi_lr(u_all, sB)
+        A = np.empty((len(u_all), 4), dtype=np.float64)
+        A[:, 0] = one_m_va * pTL
+        A[:, 1] = one_m_va * pTR
+        A[:, 2] = va_all * pBL
+        A[:, 3] = va_all * pBR
+        for col_i in range(4):
+            c_mean = np.bincount(line_ids, weights=A[:, col_i] * w_norm_all, minlength=n_lines)
+            A[:, col_i] -= c_mean[line_ids]
+        wt = ew_all.copy()
         coef = np.zeros(4, dtype=np.float64)
-        for _ in range(5):
+        for _ in range(n_iters):
             Aw = A * wt[:, None]
-            coef = np.linalg.solve(Aw.T @ A + R, Aw.T @ y)
-            resid = np.abs(A @ coef - y)
-            wt = bw_arr * np.where(resid <= delta_px, 1.0, delta_px / np.maximum(resid, 1e-9))
-        resid = np.abs(A @ coef - y)
+            coef = np.linalg.solve(Aw.T @ A + R, Aw.T @ y_all)
+            resid = np.abs(A @ coef - y_all)
+            wt = ew_all * np.where(resid <= delta_px, 1.0, delta_px / np.maximum(resid, 1e-9))
+        resid = np.abs(A @ coef - y_all)
         loss = float(
-            np.sum(bw_arr * np.where(resid <= delta_px, 0.5 * resid * resid, delta_px * (resid - 0.5 * delta_px)))
+            np.sum(ew_all * np.where(resid <= delta_px, 0.5 * resid * resid, delta_px * (resid - 0.5 * delta_px)))
         )
         return loss, coef
 
     bs_peak = (binding_side or "auto").lower().strip()
     if bs_peak == "right":
-        # Left physical page (spine on right): arch shoulder peaks toward the right/spine side
         s_lo, s_hi = 0.42, 0.86
     elif bs_peak == "left":
-        # Right physical page (spine on left): arch shoulder peaks toward the left/spine side
         s_lo, s_hi = 0.14, 0.58
     else:
         s_lo, s_hi = 0.16, 0.84
@@ -690,19 +705,22 @@ def _solve_direct_6pt_horizontal(
     best_loss = 1e30
     best_coef = np.zeros(4, dtype=np.float64)
     best_sT, best_sB = 0.5 * (s_lo + s_hi), 0.5 * (s_lo + s_hi)
-    for s in np.linspace(s_lo, s_hi, 18):
-        loss, coef = _eval_s_pair(float(s), float(s))
+    for s in np.linspace(s_lo, s_hi, 11):
+        loss, coef = _eval_s_pair(float(s), float(s), n_iters=3)
         if loss < best_loss:
             best_loss, best_coef, best_sT, best_sB = loss, coef, float(s), float(s)
 
-    cands = np.clip(np.linspace(best_sT - 0.14, best_sT + 0.14, 9), max(0.12, s_lo - 0.04), min(0.88, s_hi + 0.04))
+    cands = np.clip(np.linspace(best_sT - 0.12, best_sT + 0.12, 5), max(0.12, s_lo - 0.04), min(0.88, s_hi + 0.04))
     for sT in cands:
         for sB in cands:
             if abs(float(sT) - float(sB)) > 0.10:
                 continue
-            loss, coef = _eval_s_pair(float(sT), float(sB))
+            loss, coef = _eval_s_pair(float(sT), float(sB), n_iters=3)
             if loss < best_loss:
                 best_loss, best_coef, best_sT, best_sB = loss, coef, float(sT), float(sB)
+
+    # Final 5-iteration Huber-IRLS polish at winning (sT, sB)
+    best_loss, best_coef = _eval_s_pair(best_sT, best_sB, n_iters=5)
 
     max_h = 0.20 * page_h
     hTL, hTR, hBL, hBR = [float(np.clip(val, -max_h, max_h)) for val in best_coef]
@@ -825,23 +843,53 @@ def _extract_horizontal_text_lines(
     v_rules = cv2.dilate(v_rules, np.ones((3, 3), np.uint8))
     ink = cv2.bitwise_and(ink, cv2.bitwise_not(v_rules))
 
-    # Connect characters along horizontal text lines
-    kx = max(11, int(round(work_w * 0.028)) | 1)
+    # Extract crisp 1px horizontal printed rules BEFORE MORPH_OPEN(5, 2) erases them.
+    # Full-width rules are exact 3D curvature & tilt guides (especially on ruled tables/vocab sheets).
+    lines: list[tuple[np.ndarray, np.ndarray]] = []
+    min_w = int(work_w * min_span_frac)
+    step_x = max(4, work_w // 64)
+    half_win = max(4, step_x)
+    rule_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(21, int(work_w * 0.08) | 1), 1))
+    h_rules = cv2.morphologyEx(ink, cv2.MORPH_OPEN, rule_k)
+    n_rl, lbl_rl, stats_rl, _ = cv2.connectedComponentsWithStats(h_rules, connectivity=8)
+    for lbl in range(1, n_rl):
+        x, y, bw, bh, _ = stats_rl[lbl]
+        if bw < min_w or bh < 1 or bh > max(6, int(work_h * 0.015)):
+            continue
+        roi_r = lbl_rl[y : y + bh, x : x + bw] == lbl
+        xs_list, ys_list = [], []
+        for cx in range(0, bw, step_x):
+            x0_w = max(0, cx - half_win)
+            x1_w = min(bw, cx + half_win + 1)
+            col_ys = np.where(roi_r[:, x0_w:x1_w])[0]
+            if col_ys.size >= 2:
+                xs_list.append((x + cx) / float(work_w))
+                ys_list.append((y + float(np.median(col_ys))) / float(work_h))
+        if len(xs_list) >= 8:
+            xs_arr = np.asarray(xs_list, dtype=np.float64)
+            ys_arr = np.asarray(ys_list, dtype=np.float64)
+            if len(ys_arr) >= 5:
+                ys_pad = np.pad(ys_arr, 2, mode="edge")
+                ys_arr = np.median(
+                    np.stack([ys_pad[i : i + len(ys_arr)] for i in range(5)], axis=0), axis=0
+                )
+            lines.append((xs_arr, ys_arr))
+
+    # Connect characters along horizontal text lines (bridge moderate word gaps without merging rows)
+    kx = max(11, int(round(work_w * 0.038)) | 1)
     closed = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kx, 1)))
     closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 2)))
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
 
-    lines: list[tuple[np.ndarray, np.ndarray]] = []
-    min_w = int(work_w * min_span_frac)
+    text_segs: list[tuple[np.ndarray, np.ndarray]] = []
+    min_seg_w = max(16, int(work_w * min(0.10, min_span_frac * 0.55)))
     max_h = int(work_h * 0.065)
     min_h = max(3, int(work_h * 0.005))
-    step_x = max(4, work_w // 64)
-    half_win = max(4, step_x)
 
     for lbl in range(1, num_labels):
         x, y, bw, bh, area = stats[lbl]
-        if bw < min_w or bh < min_h or bh > max_h:
+        if bw < min_seg_w or bh < min_h or bh > max_h:
             continue
         if area / max(1, bw * bh) > 0.88 and bh > work_h * 0.025:
             continue
@@ -855,7 +903,7 @@ def _extract_horizontal_text_lines(
             if col_ys.size >= 4:
                 xs_list.append((x + cx) / float(work_w))
                 ys_list.append((y + float(np.median(col_ys))) / float(work_h))
-        if len(xs_list) >= 8:
+        if len(xs_list) >= 4:
             xs_arr = np.asarray(xs_list, dtype=np.float64)
             ys_arr = np.asarray(ys_list, dtype=np.float64)
             if len(ys_arr) >= 5:
@@ -863,6 +911,37 @@ def _extract_horizontal_text_lines(
                 ys_arr = np.median(
                     np.stack([ys_pad[i : i + len(ys_arr)] for i in range(5)], axis=0), axis=0
                 )
+            text_segs.append((xs_arr, ys_arr))
+
+    # Merge collinear horizontal text segments across moderate column gaps (e.g. 2-col vocab books)
+    text_segs.sort(key=lambda s: float(s[0][0]))
+    merged: list[tuple[np.ndarray, np.ndarray]] = []
+    for seg_x, seg_y in text_segs:
+        seg_y_med = float(np.median(seg_y))
+        best_i = -1
+        best_gap = 1e9
+        for mi, (mx_a, my_a) in enumerate(merged):
+            gap_x = float(seg_x[0] - mx_a[-1])
+            if gap_x < -0.02 or gap_x > 0.14:
+                continue
+            if abs(float(np.median(my_a)) - seg_y_med) > 0.010:
+                continue
+            if abs(float(seg_y[0] - my_a[-1])) > 0.012:
+                continue
+            if gap_x < best_gap:
+                best_gap = gap_x
+                best_i = mi
+        if best_i >= 0:
+            mx_a, my_a = merged[best_i]
+            comb_x = np.concatenate([mx_a, seg_x])
+            comb_y = np.concatenate([my_a, seg_y])
+            order = np.argsort(comb_x)
+            merged[best_i] = (comb_x[order], comb_y[order])
+        else:
+            merged.append((seg_x, seg_y))
+
+    for xs_arr, ys_arr in merged:
+        if len(xs_arr) >= 8 and float(xs_arr[-1] - xs_arr[0]) >= min_span_frac:
             lines.append((xs_arr, ys_arr))
     return lines
 
@@ -1298,11 +1377,16 @@ def clean_scansnap_borders_fast(
     writing_mode: str = "horizontal",
     binding_side: str = "auto",
     work_max_dim: int = 600,
+    crop_to_ink: bool = False,
 ) -> np.ndarray:
     """Fast (<10 ms on 12MP) post-UVDoc outer desk/sleeve & facing-page sliver cleanup.
 
-    Runs connected-component border masking, gutter valley detection, and tight ink bbox
-    estimation on a downsampled mask, then applies results cleanly at full resolution.
+    Runs connected-component border masking and gutter-sliver clearing on a downsampled mask,
+    then applies results cleanly at full resolution.
+
+    By default (`crop_to_ink=False`), preserves the exact physical page dimensions and trim
+    aspect ratio established by the boundary/dewarp stage so sparse / chapter-opener pages
+    never get stretched or re-scaled inconsistently.
     """
     h, w = img.shape[:2]
     is_color = img.ndim == 3
@@ -1357,6 +1441,7 @@ def clean_scansnap_borders_fast(
     cx0, cx1 = int(sw * 0.22), int(sw * 0.78)
     center_labels = set(np.unique(labels[cy0:cy1, cx0:cx1]).tolist())
     center_labels.discard(0)
+    k_erode_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     for lbl in border_labels:
         if lbl in center_labels:
             continue
@@ -1368,11 +1453,24 @@ def clean_scansnap_borders_fast(
         area_s = float(stats_solid[lbl, cv2.CC_STAT_AREA])
         if area_s > img_area_s * 0.15:
             continue
+        x_c, y_c, bw_c, bh_c, _ = stats_solid[lbl]
         comp_bool = labels == lbl
-        if float(np.median(gray_s[comp_bool])) > 175.0:
+        med_g = float(np.median(gray_s[comp_bool]))
+        if med_g > 175.0:
             continue
-        if area_s >= 60.0 and float(np.mean(text_stroke_s[comp_bool])) >= 0.015:
-            continue
+        # Exempt thin pitch-black desk slivers strictly hugging the outer 4.2% border from
+        # the false text_stroke_s abort (high-contrast white-paper step causes blur-gray > 24).
+        is_thin_pitch_sliver = med_g < 50.0 and (
+            (y_c + bh_c <= sh * 0.042)
+            or (y_c >= sh * 0.958)
+            or (bs != "left" and x_c + bw_c <= sw * 0.042)
+            or (bs != "right" and x_c >= sw * 0.958)
+        )
+        if (not is_thin_pitch_sliver) and area_s >= 60.0:
+            eroded_c = cv2.erode(comp_bool.astype(np.uint8), k_erode_3) > 0
+            check_mask = eroded_c if int(np.count_nonzero(eroded_c)) >= 40 else comp_bool
+            if float(np.mean(text_stroke_s[check_mask])) >= 0.015:
+                continue
         erase_solid[comp_bool] = 255
         has_solid = True
 
@@ -1453,18 +1551,19 @@ def clean_scansnap_borders_fast(
             right_cut = int(round(right_cut_s * w / float(sw)))
             out[:, right_cut:] = white_fill
 
-    # 3. Tight crop to remaining ink content + clean uniform white margin (computed on small mask)
-    ys, xs = np.nonzero(gray_s < 235)
-    if ys.size > 40 and xs.size > 40:
-        sx = float(w) / float(sw)
-        sy = float(h) / float(sh)
-        pad_x = max(24, int(w * 0.035))
-        pad_y = max(24, int(h * 0.035))
-        x0 = max(0, int(np.percentile(xs, 0.2) * sx) - pad_x)
-        x1 = min(w, int(np.percentile(xs, 99.8) * sx) + pad_x)
-        y0 = max(0, int(np.percentile(ys, 0.2) * sy) - pad_y)
-        y1 = min(h, int(np.percentile(ys, 99.8) * sy) + pad_y)
-        if (x1 - x0) >= w * 0.40 and (y1 - y0) >= h * 0.40:
-            out = out[y0:y1, x0:x1]
+    # 3. Optional tight crop to remaining ink content (disabled by default to preserve physical trim ratio)
+    if crop_to_ink:
+        ys, xs = np.nonzero(gray_s < 235)
+        if ys.size > 40 and xs.size > 40:
+            sx = float(w) / float(sw)
+            sy = float(h) / float(sh)
+            pad_x = max(24, int(w * 0.035))
+            pad_y = max(24, int(h * 0.035))
+            x0 = max(0, int(np.percentile(xs, 0.2) * sx) - pad_x)
+            x1 = min(w, int(np.percentile(xs, 99.8) * sx) + pad_x)
+            y0 = max(0, int(np.percentile(ys, 0.2) * sy) - pad_y)
+            y1 = min(h, int(np.percentile(ys, 99.8) * sy) + pad_y)
+            if (x1 - x0) >= w * 0.40 and (y1 - y0) >= h * 0.40:
+                out = out[y0:y1, x0:x1]
 
     return out

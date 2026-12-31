@@ -347,8 +347,13 @@ def process_single_page(
         _, bot_arc_len = _eval_asym_curve_arclen(bl, bm, br, 64)
         w_arc = 0.5 * (top_arc_len + bot_arc_len)
         h_arc = 0.5 * (float(np.hypot(*(bl - tl))) + float(np.hypot(*(br - tr))))
-        out_h = h
-        out_w = int(np.clip(round(out_h * (w_arc / max(1.0, h_arc))), int(h * 0.40), int(h * 0.98)))
+        nat_h = h
+        nat_w = int(np.clip(round(nat_h * (w_arc / max(1.0, h_arc))), int(h * 0.40), int(h * 0.98)))
+        if config.fixed_canvas_px is not None:
+            sc_m = min(1.0, float(config.fixed_canvas_px[0]) * 0.96 / max(1, nat_w), float(config.fixed_canvas_px[1]) * 0.96 / max(1, nat_h))
+            out_w, out_h = max(64, int(round(nat_w * sc_m))), max(64, int(round(nat_h * sc_m)))
+        else:
+            out_w, out_h = nat_w, nat_h
 
         top_xy, _ = _eval_asym_curve_arclen(tl, tm, tr, out_w)
         bot_xy, _ = _eval_asym_curve_arclen(bl, bm, br, out_w)
@@ -369,7 +374,7 @@ def process_single_page(
             replayed_bgr = f_res.image
             finger_removed = f_res.finger_detected
             finger_area_ratio = f_res.mask_area_ratio
-            finger_near_text = f_res.near_text
+            finger_near_text = bool(f_res.near_text and f_res.mask_area_ratio >= 0.004)
         rendered, is_color, color_score = render_scansnap_page(
             replayed_bgr,
             mode=tone_mode,
@@ -419,8 +424,13 @@ def process_single_page(
     try:
         b_res = detect_single_page_six_points(work_bgr, binding_side=config.binding_side)
         if b_res.six_points_norm is not None and b_res.confidence >= 0.45:
+            single_tgt = config.fixed_canvas_px or (
+                resolve_target_canvas_px(config.page_size_preset, config.target_dpi, (w, h))
+                if config.page_size_preset != "auto"
+                else None
+            )
             dewarped_bgr, six_pts_norm_out, curvature_out = dewarp_single_page_from_boundary(
-                work_bgr, b_res, writing_mode=config.writing_mode
+                work_bgr, b_res, writing_mode=config.writing_mode, target_canvas_px=single_tgt
             )
             eff_binding_side = b_res.binding_side or config.binding_side
             dewarp_mode = "unified_boundary_c1_3d"
@@ -444,7 +454,7 @@ def process_single_page(
         dewarped_bgr = f_res.image
         finger_removed = f_res.finger_detected
         finger_area_ratio = f_res.mask_area_ratio
-        finger_near_text = f_res.near_text
+        finger_near_text = bool(f_res.near_text and f_res.mask_area_ratio >= 0.004)
 
     # ── Stage C: ScanSnap Tone Renderer (#FFFFFF + smooth 8-bit ink + auto color/gray) ──
     rendered, is_color, color_score = render_scansnap_page(
@@ -455,9 +465,9 @@ def process_single_page(
         ink_gamma=config.ink_gamma,
     )
 
-    # ── Stage D: Fast (<10 ms) outer desk/sleeve & facing-page sliver trim ──
+    # ── Stage D: Fast (<10 ms) outer desk/sleeve & facing-page sliver cleanup (size-preserving) ──
     rendered = clean_scansnap_borders_fast(
-        rendered, writing_mode=config.writing_mode, binding_side=eff_binding_side
+        rendered, writing_mode=config.writing_mode, binding_side=eff_binding_side, crop_to_ink=False
     )
     ink_density, edge_residue_ratio = _measure_ink_and_edge_residue(rendered)
 
@@ -608,8 +618,13 @@ def process_spread_ten_points(
         _, bot_arc_len = _eval_asym_curve_arclen(bl, bm, br, 64)
         w_arc = 0.5 * (top_arc_len + bot_arc_len)
         h_arc = 0.5 * (float(np.hypot(*(bl - tl))) + float(np.hypot(*(br - tr))))
-        out_h = max(64, int(round(h_arc)))
-        out_w = int(np.clip(round(out_h * (w_arc / max(1.0, h_arc))), int(out_h * 0.40), int(out_h * 0.98)))
+        nat_h = max(64, int(round(h_arc)))
+        nat_w = int(np.clip(round(nat_h * (w_arc / max(1.0, h_arc))), int(nat_h * 0.40), int(nat_h * 0.98)))
+        if config.fixed_canvas_px is not None:
+            sc_s = min(1.0, float(config.fixed_canvas_px[0]) * 0.96 / max(1, nat_w), float(config.fixed_canvas_px[1]) * 0.96 / max(1, nat_h))
+            out_w, out_h = max(64, int(round(nat_w * sc_s))), max(64, int(round(nat_h * sc_s)))
+        else:
+            out_w, out_h = nat_w, nat_h
 
         top_xy, _ = _eval_asym_curve_arclen(tl, tm, tr, out_w)
         bot_xy, _ = _eval_asym_curve_arclen(bl, bm, br, out_w)
@@ -634,7 +649,7 @@ def process_spread_ten_points(
             half_bgr = f_res.image
             finger_removed = f_res.finger_detected
             finger_area_ratio = f_res.mask_area_ratio
-            finger_near_text = f_res.near_text
+            finger_near_text = bool(f_res.near_text and f_res.mask_area_ratio >= 0.004)
 
         rendered, is_color, color_score = render_scansnap_page(
             half_bgr,
@@ -644,7 +659,7 @@ def process_spread_ten_points(
             ink_gamma=config.ink_gamma,
         )
         rendered = clean_scansnap_borders_fast(
-            rendered, writing_mode=config.writing_mode, binding_side=half_binding_side
+            rendered, writing_mode=config.writing_mode, binding_side=half_binding_side, crop_to_ink=False
         )
         ink_density, edge_residue_ratio = _measure_ink_and_edge_residue(rendered)
         target_wh = config.fixed_canvas_px or resolve_target_canvas_px(
@@ -733,8 +748,13 @@ def process_spread_unified(
 
     def _process_half(half_b, half_side: str) -> tuple[PageProcessResult, list[list[float]]]:
         nonlocal shared_canvas
+        half_tgt = shared_canvas or (
+            resolve_target_canvas_px(config.page_size_preset, config.target_dpi, (spread_bgr.shape[1] // 2, spread_bgr.shape[0]))
+            if config.page_size_preset != "auto"
+            else None
+        )
         dewarped_bgr, six_out, curv_out = dewarp_single_page_from_boundary(
-            spread_bgr, half_b, writing_mode=config.writing_mode
+            spread_bgr, half_b, writing_mode=config.writing_mode, target_canvas_px=half_tgt
         )
         b_side = half_b.binding_side
         finger_removed = False
@@ -745,7 +765,7 @@ def process_spread_unified(
             dewarped_bgr = f_res.image
             finger_removed = f_res.finger_detected
             finger_area_ratio = f_res.mask_area_ratio
-            finger_near_text = f_res.near_text
+            finger_near_text = bool(f_res.near_text and f_res.mask_area_ratio >= 0.004)
 
         rendered, is_color, color_score = render_scansnap_page(
             dewarped_bgr,
@@ -755,7 +775,7 @@ def process_spread_unified(
             ink_gamma=config.ink_gamma,
         )
         rendered = clean_scansnap_borders_fast(
-            rendered, writing_mode=config.writing_mode, binding_side=b_side
+            rendered, writing_mode=config.writing_mode, binding_side=b_side, crop_to_ink=False
         )
         ink_density, edge_residue_ratio = _measure_ink_and_edge_residue(rendered)
 
@@ -798,10 +818,20 @@ def process_spread_unified(
     right_res, r_six = _process_half(b_spread.right_half_boundary, "right")
 
     # Fuse refined left/right 6-point curves into a coherent 10-point handle array for UI editor
+    # without letting an outlier half drag its healthy sibling across the spine V-notch.
     tm_x = round(0.5 * (l_six[2][0] + r_six[0][0]), 5)
-    tm_y = round(max(l_six[2][1], r_six[0][1]), 5)
     bm_x = round(0.5 * (l_six[5][0] + r_six[3][0]), 5)
-    bm_y = round(min(l_six[5][1], r_six[3][1]), 5)
+    orig_ten = b_spread.ten_points_norm
+    if abs(l_six[2][1] - r_six[0][1]) <= 0.030:
+        tm_y = round(max(l_six[2][1], r_six[0][1]), 5)
+    else:
+        ref_tmy = float(orig_ten[2][1])
+        tm_y = round(l_six[2][1] if abs(l_six[2][1] - ref_tmy) <= abs(r_six[0][1] - ref_tmy) else r_six[0][1], 5)
+    if abs(l_six[5][1] - r_six[3][1]) <= 0.030:
+        bm_y = round(min(l_six[5][1], r_six[3][1]), 5)
+    else:
+        ref_bmy = float(orig_ten[7][1])
+        bm_y = round(l_six[5][1] if abs(l_six[5][1] - ref_bmy) <= abs(r_six[3][1] - ref_bmy) else r_six[3][1], 5)
     ten_pts = [
         [round(l_six[0][0], 5), round(l_six[0][1], 5)],
         [round(l_six[1][0], 5), round(l_six[1][1], 5)],

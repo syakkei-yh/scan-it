@@ -496,65 +496,143 @@ struct SwissToggleRow: View {
     }
 }
 
-// MARK: - Horizontal Scan It! Brand Wordmark Logo (Toolbar Lockup)
+// MARK: - Horizontal Scan It! Brand Wordmark Logo (Horizon Fade Toolbar Lockup)
 
 struct ScanItToolbarLogo: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let p = SwissPalette.forScheme(scheme)
-        let ink = p.inkPrimary.opacity(scheme == .dark ? 0.90 : 0.84)
-        let orange = p.signalOrange.opacity(scheme == .dark ? 0.94 : 0.90)
+        let isDark = (scheme == .dark)
+        let ink = p.inkPrimary
+        let muted = p.inkSecondary
+        let orange = p.signalOrange
 
-        HStack(alignment: .top, spacing: 3) {
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(alignment: .firstTextBaseline, spacing: 2.5) {
-                    Text("Scan")
-                        .font(.system(size: 13.5, weight: .bold, design: .default))
-                        .tracking(-0.35)
-                        .foregroundStyle(ink)
-                    HStack(alignment: .center, spacing: 1.5) {
-                        Text("It")
-                            .font(.system(size: 13.5, weight: .bold, design: .default))
-                            .tracking(-0.3)
-                            .foregroundStyle(ink)
-                        // Geometric square-dot exclamation from AppIcon.icns
-                        VStack(spacing: 1.5) {
-                            Path { path in
-                                path.move(to: CGPoint(x: 0.0, y: 0.0))
-                                path.addLine(to: CGPoint(x: 2.8, y: 0.0))
-                                path.addLine(to: CGPoint(x: 2.25, y: 6.4))
-                                path.addLine(to: CGPoint(x: 0.55, y: 6.4))
-                                path.closeSubpath()
-                            }
-                            .fill(orange)
-                            .frame(width: 2.8, height: 6.4)
+        Canvas { context, size in
+            // Design coordinate space: 350 × 40 (low-profile, ultra-wide lowercase "scan it")
+            let s = size.width / 350.0
+            let ox: CGFloat = 0
+            let oy = size.height / 2.0 - 20.0 * s
 
-                            Rectangle()
-                                .fill(orange)
-                                .frame(width: 2.4, height: 2.2)
-                        }
-                        .offset(y: 0.4)
-                    }
-                }
-                // Delicate optical hairline matching AppIcon's center scan line
-                LinearGradient(
-                    colors: [orange.opacity(0.92), orange.opacity(0.45)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(height: 1.0)
+            @inline(__always)
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: ox + x * s, y: oy + y * s)
             }
-            .fixedSize(horizontal: true, vertical: true)
 
-            // Subtle Braun-orange indicator dot matching AppIcon top-right
-            Circle()
-                .fill(orange)
-                .frame(width: 3.5, height: 3.5)
-                .padding(.top, 1.0)
+            let bodyStrokeWidth = max(1.15, 1.85 * s)
+            let tailStrokeWidth = max(1.0, 1.65 * s)
+            let strokeStyle = StrokeStyle(lineWidth: bodyStrokeWidth, lineCap: .round, lineJoin: .round)
+            let tailStyle = StrokeStyle(lineWidth: tailStrokeWidth, lineCap: .round, lineJoin: .round)
+
+            // 1. Asymmetric lower-left tail extending from 's' baseline
+            var leftTail = Path()
+            leftTail.move(to: pt(10, 26.5))
+            leftTail.addLine(to: pt(86, 26.5))
+            let leftGradient = Gradient(stops: [
+                .init(color: muted.opacity(0.0), location: 0.0),
+                .init(color: muted.opacity(isDark ? 0.52 : 0.48), location: 0.65),
+                .init(color: ink.opacity(isDark ? 0.80 : 0.74), location: 1.0)
+            ])
+            context.stroke(
+                leftTail,
+                with: .linearGradient(leftGradient, startPoint: pt(10, 26.5), endPoint: pt(90, 26.5)),
+                style: tailStyle
+            )
+
+            // 2. Low-profile ultra-wide geometric lowercase glyphs: s c a n   i t
+            var glyphs = Path()
+
+            // s
+            glyphs.move(to: pt(101, 16.5))
+            glyphs.addLine(to: pt(88, 16.5))
+            glyphs.addCurve(to: pt(82, 19.2), control1: pt(83.5, 16.5), control2: pt(82, 17.8))
+            glyphs.addCurve(to: pt(92, 21.4), control1: pt(82, 20.8), control2: pt(85, 21.2))
+            glyphs.addCurve(to: pt(102, 24.0), control1: pt(99, 21.6), control2: pt(102, 22.3))
+            glyphs.addCurve(to: pt(93, 26.5), control1: pt(102, 25.8), control2: pt(99, 26.5))
+            glyphs.addLine(to: pt(82, 26.5))
+
+            // c
+            glyphs.move(to: pt(136, 17.4))
+            glyphs.addCurve(to: pt(125, 16.5), control1: pt(133, 16.7), control2: pt(129.5, 16.5))
+            glyphs.addCurve(to: pt(114, 21.5), control1: pt(117.5, 16.5), control2: pt(114, 18.8))
+            glyphs.addCurve(to: pt(125, 26.5), control1: pt(114, 24.2), control2: pt(117.5, 26.5))
+            glyphs.addCurve(to: pt(136, 25.6), control1: pt(129.5, 26.5), control2: pt(133, 26.3))
+
+            // a
+            glyphs.move(to: pt(149, 17.3))
+            glyphs.addCurve(to: pt(161, 16.5), control1: pt(152.5, 16.6), control2: pt(156, 16.5))
+            glyphs.addCurve(to: pt(170, 20.5), control1: pt(167, 16.5), control2: pt(170, 18.0))
+            glyphs.addLine(to: pt(170, 26.5))
+
+            glyphs.move(to: pt(170, 21.3))
+            glyphs.addLine(to: pt(156, 21.3))
+            glyphs.addCurve(to: pt(147.5, 23.9), control1: pt(150.5, 21.3), control2: pt(147.5, 22.4))
+            glyphs.addCurve(to: pt(156.5, 26.5), control1: pt(147.5, 25.4), control2: pt(150.5, 26.5))
+            glyphs.addCurve(to: pt(170, 24.2), control1: pt(162.5, 26.5), control2: pt(167, 25.6))
+
+            // n
+            glyphs.move(to: pt(184, 16.5))
+            glyphs.addLine(to: pt(184, 26.5))
+            glyphs.move(to: pt(184, 19.8))
+            glyphs.addCurve(to: pt(196.5, 16.5), control1: pt(187, 17.4), control2: pt(191, 16.5))
+            glyphs.addCurve(to: pt(206.5, 21.2), control1: pt(203, 16.5), control2: pt(206.5, 18.3))
+            glyphs.addLine(to: pt(206.5, 26.5))
+
+            // i stem
+            glyphs.move(to: pt(227, 16.8))
+            glyphs.addLine(to: pt(227, 26.5))
+
+            // t
+            glyphs.move(to: pt(246, 12.0))
+            glyphs.addLine(to: pt(246, 23.6))
+            glyphs.addCurve(to: pt(254, 26.5), control1: pt(246, 25.7), control2: pt(248.5, 26.5))
+            glyphs.addLine(to: pt(261, 26.5))
+            glyphs.move(to: pt(239, 16.5))
+            glyphs.addLine(to: pt(254, 16.5))
+
+            let bodyGradient = Gradient(stops: [
+                .init(color: ink.opacity(isDark ? 0.68 : 0.64), location: 0.0),
+                .init(color: ink.opacity(isDark ? 0.86 : 0.80), location: 0.25),
+                .init(color: ink.opacity(isDark ? 0.86 : 0.80), location: 0.75),
+                .init(color: ink.opacity(isDark ? 0.68 : 0.64), location: 1.0)
+            ])
+            context.stroke(
+                glyphs,
+                with: .linearGradient(bodyGradient, startPoint: pt(74, 20), endPoint: pt(274, 20)),
+                style: strokeStyle
+            )
+
+            // i dot
+            let dotRadius = max(0.85, 1.15 * s)
+            let dotCenter = pt(227, 12.5)
+            let dotRect = CGRect(
+                x: dotCenter.x - dotRadius,
+                y: dotCenter.y - dotRadius,
+                width: dotRadius * 2,
+                height: dotRadius * 2
+            )
+            context.fill(
+                Path(ellipseIn: dotRect),
+                with: .color(ink.opacity(isDark ? 0.74 : 0.68))
+            )
+
+            // 3. Asymmetric upper-right tail extending from 't' crossbar
+            var rightTail = Path()
+            rightTail.move(to: pt(253, 16.5))
+            rightTail.addLine(to: pt(340, 16.5))
+            let rightGradient = Gradient(stops: [
+                .init(color: ink.opacity(isDark ? 0.80 : 0.74), location: 0.0),
+                .init(color: orange.opacity(isDark ? 0.62 : 0.55), location: 0.45),
+                .init(color: orange.opacity(0.0), location: 1.0)
+            ])
+            context.stroke(
+                rightTail,
+                with: .linearGradient(rightGradient, startPoint: pt(252, 16.5), endPoint: pt(342, 16.5)),
+                style: tailStyle
+            )
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
+        .frame(width: 224, height: 26)
+        .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Scan It!")
     }

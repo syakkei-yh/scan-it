@@ -210,17 +210,21 @@ def extract_paper_top_bottom_curves(
     return _robust_cubic(tx, ty), _robust_cubic(bx, by), max(conf, 0.65)
 
 
-def detect_spread_gutter_line(bgr: np.ndarray) -> tuple[float, float, float]:
+def detect_spread_gutter_line(
+    bgr: np.ndarray,
+    *,
+    ocr_boxes_norm: Optional[list[tuple[float, float, float, float]]] = None,
+) -> tuple[float, float, float]:
     """Detect the central binding gutter line x(y) in a 2-page spread.
 
-    Combines three complementary physical cues so dense heading/checkbox columns near the
-    spine can never fool the seam detector:
-      1. Top & bottom physical paper-edge V-notches (the unmistakable V-valley at top and
-         inverted-V notch at bottom where left and right pages meet at the spine).
+    Combines four complementary physical cues so dense heading/checkbox columns near the
+    spine or asymmetric cast shadows can never fool the seam detector:
+      1. Illumination-normalized top & bottom physical paper-edge V-notches.
       2. Text-erased illumination valley (morphological closing removes printed ink before
          measuring the shadow trough, so dark bold text never mimics a gutter).
       3. Text-free column score (morphological blackhat penalizes columns containing printed
          characters/checkboxes).
+      4. OCR inter-page whitespace gap (when `ocr_boxes_norm` is supplied).
 
     Returns (gx_top_norm, gx_bot_norm, confidence) with x coords in [0.35, 0.65].
     """
@@ -244,7 +248,11 @@ def detect_spread_gutter_line(bgr: np.ndarray) -> tuple[float, float, float]:
     v_bot_x: Optional[float] = None
     v_bot_w: float = 0.0
     try:
-        blur_m = cv2.GaussianBlur(small, (7, 7), 0)
+        sigma_sil = max(16.0, float(min(sw, sh)) * 0.08)
+        bg_sil = cv2.GaussianBlur(small.astype(np.float32), (0, 0), sigmaX=sigma_sil)
+        l_norm_sil = np.clip(small.astype(np.float32) / np.maximum(bg_sil, 30.0) * 195.0, 0.0, 255.0)
+        sil_blend = np.clip(0.5 * small.astype(np.float32) + 0.5 * l_norm_sil, 0.0, 255.0).astype(np.uint8)
+        blur_m = cv2.GaussianBlur(sil_blend, (7, 7), 0)
         _, mask_m = cv2.threshold(blur_m, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         mask_m = cv2.morphologyEx(mask_m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
         mask_m = cv2.morphologyEx(mask_m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
@@ -352,20 +360,38 @@ def detect_spread_gutter_line(bgr: np.ndarray) -> tuple[float, float, float]:
         # Strong penalty wherever printed text/checkboxes exist
         text_free_score = np.clip(1.0 - col_ink_s / max(0.035, float(np.percentile(col_ink_s, 90)) + 1e-4), 0.0, 1.0)
 
+        # Cue 4: OCR inter-page whitespace gap (boosts clean gap between left & right page blocks)
+        ocr_adj = np.zeros(n_cols, dtype=np.float32)
+        if ocr_boxes_norm and len(ocr_boxes_norm) >= 6:
+            band_boxes = [b for b in ocr_boxes_norm if b[3] >= yf0 and b[1] <= yf1]
+            if band_boxes:
+                b_x0 = np.asarray([b[0] for b in band_boxes], dtype=np.float32)
+                b_x1 = np.asarray([b[2] for b in band_boxes], dtype=np.float32)
+                b_cx = 0.5 * (b_x0 + b_x1)
+                # Vectorized across candidate columns xs_norm_cols: shape (n_boxes, n_cols)
+                xs_row = xs_norm_cols[None, :]
+                crosses = (b_x0[:, None] + 0.005 < xs_row) & (xs_row < b_x1[:, None] - 0.005)
+                cross_frac = np.mean(crosses, axis=0).astype(np.float32)
+                has_left = np.any(b_cx[:, None] < xs_row, axis=0)
+                has_right = np.any(b_cx[:, None] > xs_row, axis=0)
+                both_sides = has_left & has_right
+                ocr_gap_score = np.where(both_sides, np.clip(1.0 - cross_frac * 2.5, 0.0, 1.0), 0.0).astype(np.float32)
+                ocr_adj = 0.22 * ocr_gap_score - 0.45 * cross_frac
+
         # Optional Gaussian guide from detected physical V-notches
         if both_v_locked:
             x_v_pred = float(v_top_x) * (1.0 - ymid) + float(v_bot_x) * ymid
             v_prior = np.exp(-0.5 * ((xs_norm_cols - x_v_pred) / 0.015) ** 2).astype(np.float32)
-            score = 0.30 * dark_score + 0.35 * text_free_score + 0.35 * v_prior
+            score = 0.30 * dark_score + 0.35 * text_free_score + 0.35 * v_prior + ocr_adj
             # Hard mask outside ±2.5% of the physical V-notch spine line
             score = np.where(np.abs(xs_norm_cols - x_v_pred) <= 0.025, score, -1.0)
         elif v_top_x is not None or v_bot_x is not None:
             x_v_pred = v_top_x if v_top_x is not None else float(v_bot_x)
             v_prior = np.exp(-0.5 * ((xs_norm_cols - x_v_pred) / 0.035) ** 2).astype(np.float32)
-            score = 0.42 * dark_score + 0.34 * text_free_score + 0.24 * v_prior
+            score = 0.42 * dark_score + 0.34 * text_free_score + 0.24 * v_prior + ocr_adj
             score = np.where(np.abs(xs_norm_cols - x_v_pred) <= 0.065, score, -1.0)
         else:
-            score = 0.52 * dark_score + 0.38 * text_free_score + 0.10 * center_prior
+            score = 0.52 * dark_score + 0.38 * text_free_score + 0.10 * center_prior + ocr_adj
 
         best_idx = int(np.argmax(score))
         gx_b = float(x0 + best_idx) / float(sw)

@@ -373,6 +373,31 @@ def test_7_spine_shadow_finger_no_text_erasure() -> None:
     assert ink_on >= ink_off * 0.90, f"Adjacent text ink lost under spine shadow: off={ink_off}, on={ink_on}"
 
 
+def test_8_shadowed_right_thumb_vs_pink_tab() -> None:
+    # 8a. Shadowed dark right thumb protruding ~8% inward with D-shape (bh/bw~1.7, wb_ab~(18,11))
+    page = _make_horizontal_text_page(w=1200, h=1700)
+    with_thumb, _ = _draw_synthetic_thumb(
+        page,
+        center=(1195, 860),
+        axes=(96, 130),
+        angle_deg=0.0,
+        skin_bgr=(46, 56, 102),
+        nail_bgr=(96, 98, 122),
+        shadow_strength=0.35,
+        nail_offset=(-42, 0),
+    )
+    res_t = remove_border_fingers(with_thumb, binding_side="left")
+    print(f"[TEST 8a SHADOWED RIGHT THUMB] detected={res_t.finger_detected}, area={res_t.mask_area_ratio:.4f}")
+    assert res_t.finger_detected is True, "Shadowed right thumb must NOT be rejected by Guard C"
+
+    # 8b. Pink/coral printed vertical index tab on right border must still be protected
+    page_tab = _make_horizontal_text_page(w=1200, h=1700)
+    cv2.rectangle(page_tab, (1152, 420), (1200, 560), (165, 145, 215), -1)
+    res_tab = remove_border_fingers(page_tab, binding_side="left")
+    print(f"[TEST 8b PINK INDEX TAB] detected={res_tab.finger_detected}")
+    assert res_tab.finger_detected is False, "Printed pink/coral index tab must remain protected"
+
+
 def main() -> None:
     test_1_horizontal_right_thumb()
     test_2_yellowed_vertical_bottom_left_finger()
@@ -381,6 +406,7 @@ def main() -> None:
     test_5_performance_12mp()
     test_6_wood_desk_top_sliver_rejected()
     test_7_spine_shadow_finger_no_text_erasure()
+    test_8_shadowed_right_thumb_vs_pink_tab()
     print("\nALL FINGER REMOVER TESTS PASSED!")
 
 

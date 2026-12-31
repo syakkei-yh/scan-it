@@ -76,9 +76,21 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["matplotlib", "scipy", "PySide6", "PyQt6", "jax", "jaxlib", "transformers", "mlx"],
+    excludes=[
+        "matplotlib", "scipy", "PySide6", "PyQt6", "jax", "jaxlib",
+        "transformers", "mlx",
+        # Keep pillow_heif (Windows HEIC decode) & tkinter (filedialog fallback), drop unused heavy packages
+        "pypdfium2", "pypdfium2_raw", "reportlab", "pypdf", "hf_xet",
+        "onnxruntime.transformers", "onnxruntime.quantization", "onnxruntime.tools", "onnxruntime.datasets",
+        "pytest", "unittest", "IPython",
+    ],
     noarchive=False,
 )
+
+# Prune non-runtime onnxruntime subpackages collected as data/binaries by collect_all
+_ORT_DROP_PARTS = ("onnxruntime/transformers/", "onnxruntime/quantization/", "onnxruntime/tools/", "onnxruntime/datasets/")
+a.datas = [entry for entry in a.datas if not any(p in entry[0].replace("\\", "/") for p in _ORT_DROP_PARTS)]
+a.binaries = [entry for entry in a.binaries if not any(p in entry[0].replace("\\", "/") for p in _ORT_DROP_PARTS)]
 pyz = PYZ(a.pure)
 
 exe = EXE(

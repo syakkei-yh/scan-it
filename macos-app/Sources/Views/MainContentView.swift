@@ -42,8 +42,15 @@ struct MainContentView: View {
         }
         .navigationTitle("Scan It!")
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                ScanItToolbarLogo()
+            if #available(macOS 26.0, *) {
+                ToolbarItem(placement: .navigation) {
+                    ScanItToolbarLogo()
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .navigation) {
+                    ScanItToolbarLogo()
+                }
             }
 
             ToolbarItem(placement: .principal) {
